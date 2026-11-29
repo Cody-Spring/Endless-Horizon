@@ -247,6 +247,11 @@ namespace EndlessHorizon
         public void Regenerate()
         {
             Dispose();
+            if (Compat_SmoothTerrain.TryBuild(surface, Rect, depthPass, subMeshes, water))
+            {
+                Finish(alreadyFinalized: true);
+                return;
+            }
             Map m = Map;
             float y = AltitudeLayer.Terrain.AltitudeFor();
             var around = new CellTerrain[8];
@@ -354,6 +359,11 @@ namespace EndlessHorizon
             }
             AddSeamFans(around, blends, fanOn);
             if (!depthPass) AddBridgeProps();
+            Finish(alreadyFinalized: false);
+        }
+
+        private void Finish(bool alreadyFinalized)
+        {
             VertexCount = 0;
             foreach (LayerSubMesh sm in subMeshes)
             {
@@ -364,7 +374,7 @@ namespace EndlessHorizon
             Bounds bounds = Rect.ExpandedBy(2).ToBounds();
             foreach (LayerSubMesh sm in subMeshes)
             {
-                sm.FinalizeMesh(MeshParts.All);
+                if (!alreadyFinalized) sm.FinalizeMesh(MeshParts.All);
                 sm.mesh.bounds = bounds;
             }
             if (depthPass)

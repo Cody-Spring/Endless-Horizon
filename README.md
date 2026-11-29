@@ -65,7 +65,7 @@ Your results may vary depending on your hardware and mod setup, but if you need 
 - **ReGrowth 2** — Supports modded rock graphics and variants, including rocks beneath fog of war.
 - **Fog Color Changer** — Uses your map's fog color for the extended landscape.
 - **Weather Reimagined** — Extends its weather overlay beyond the map.
-- **Smooth Terrain** — Recognizes blended terrain when generating the surroundings.
+- **Smooth Terrain** — Recognizes blended terrain when generating the surroundings, and in Meshing mode smooths the landscape beyond so it matches terrain within the map.
 - **Realistic Rain** — Puddles and accumulated snow remain inside the playable map.
 - **RimWorld: Waves** — Extends Waves' ocean rendering beyond the map border, allowing waves to continue seamlessly across the edge.
 - **RimWorld: Living Waters** — Extends rivers, lakes, marshes, cave pools, and springs beyond the map border using Living Waters' visuals.
