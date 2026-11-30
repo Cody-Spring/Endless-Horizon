@@ -126,7 +126,6 @@ namespace EndlessHorizon
             HorizonDomain domain = surface.Domain;
             int fogStart = surface.FogStart;
             bool printThings = HorizonDebug.Things && HorizonSettings.Current.things;
-            bool cliffRubble = printThings && rocks != null && Compat_ScatteredStones.Active;
             SectionLayer layer = work.Layer = MakeScratchLayer(map);
             var before = new List<int>();
             float maxDist = FogRamp.CoveredFrom(fogStart, surface.Ring, FogRamp.HiddenAlpha);
@@ -149,10 +148,6 @@ namespace EndlessHorizon
                     {
                         rocks.PrintRock(layer, c);
                         work.Printed++;
-                        if (cliffRubble && d <= maxDist)
-                        {
-                            Compat_ScatteredStones.PrintCliffRubble(surface, layer, c);
-                        }
                         if (surface.Fogged(c))
                         {
                             anyFog = true;

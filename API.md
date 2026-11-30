@@ -57,7 +57,8 @@ Most calls take an `owner`: your packageId in lower case, for example `author.re
 
 - IDs you register start with `owner + "."`, for example `author.reefs.field`.
 - Refused (`false` or `null`): upper-case letters, spaces, the built-in names `waves`, `livingwaters`, `quietwonders`,
-  `weatherreimagined`, `realisticrain`, `scatteredstones`, `smoothterrain`, and the first word of any EH ID: `terrain`, `space`, `surface`, `weather`,
+  `weatherreimagined`, `realisticrain`, `scatteredstones`, `smoothterrain` (the last two from 1.0.0.7), and the first
+  word of any EH ID: `terrain`, `space`, `surface`, `weather`,
   `light`, `fog`, `water`, `river`.
 - Owners are not checked against your mod. Passing another mod's owner makes you act as that mod. Use your own.
 
@@ -458,9 +459,11 @@ Only while that integration is on (`Has` is true). Values mean what that mod's i
 
 | ID | What you take over |
 |---|---|
-| `waves`, `livingwaters`, `quietwonders`, `weatherreimagined`, `realisticrain`, `scatteredstones`, `smoothterrain` | That built-in integration's presentation. |
+| `waves`, `livingwaters`, `quietwonders`, `weatherreimagined`, `realisticrain` | That built-in integration's presentation. |
+| `scatteredstones`, `smoothterrain` | The same, for the integrations added in 1.0.0.7. |
 | `water.surface` | EH's outside water surface meshes. |
 | `water.depth` | EH's outside water depth pass. |
+| `terrain.surface` | EH's outside ground: its terrain meshes, the blend along the map edge and its water depth pass, on the strips where the replacing owner's registered layers are made (their `wanted` returned true). Elsewhere EH draws its own ground. From 1.0.0.7. |
 
 ---
 

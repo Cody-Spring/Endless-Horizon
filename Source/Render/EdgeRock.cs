@@ -26,7 +26,6 @@ namespace EndlessHorizon
                     }
                 }
                 foreach (int i in domain.Edge) Mark(i % domain.W, i / domain.W);
-                Compat_SmoothTerrain.RedrawSeam(map, domain);
             }
             catch (Exception ex)
             {

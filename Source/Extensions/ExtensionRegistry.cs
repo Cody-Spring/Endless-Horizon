@@ -158,7 +158,9 @@ namespace EndlessHorizon
 
         internal static void SetBuiltIn(string id, string state) => builtIn[id] = state;
 
-        private static bool ReplaceableNow(string id) => id == Vocabulary.WaterSurface || id == Vocabulary.WaterDepth
+        private static bool Own(string id) => id == Vocabulary.WaterSurface || id == Vocabulary.WaterDepth || id == Vocabulary.TerrainSurface;
+
+        private static bool ReplaceableNow(string id) => Own(id)
             || builtIn.TryGetValue(id, out string state) && state == "active" && !failures.ContainsKey(id);
 
         internal static IEnumerable<KeyValuePair<string, string>> Replaced => replacedBy;
@@ -166,12 +168,16 @@ namespace EndlessHorizon
         internal static bool IsReplaced(string id) =>
             replacedBy.Count > 0 && replacedBy.ContainsKey(id) && HorizonSettings.Current?.Restored(id) != true;
 
+        internal static string ReplacerOf(string id) => IsReplaced(id) && replacedBy.TryGetValue(id, out string owner) ? owner : null;
+
+        internal static bool Taken(string id) => replacedBy.Count > 0 && replacedBy.ContainsKey(id);
+
         internal static string StateOf(string id)
         {
             if (id == null) return "absent";
             if (Array.IndexOf(Vocabulary.Replacements, id) >= 0)
             {
-                bool own = id == Vocabulary.WaterSurface || id == Vocabulary.WaterDepth;
+                bool own = Own(id);
                 string state = own ? "active" : builtIn.TryGetValue(id, out string known) ? known : "absent";
                 if (state != "active") return state;
                 if (failures.ContainsKey(id)) return "failed";

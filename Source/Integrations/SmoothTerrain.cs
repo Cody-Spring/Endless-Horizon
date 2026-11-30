@@ -1,339 +1,399 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
-using System.Runtime.CompilerServices;
+using System.Reflection.Emit;
 using EndlessHorizon.Api;
 using HarmonyLib;
 using RimWorld;
-using UnityEngine;
 using Verse;
 
 namespace EndlessHorizon
 {
     internal static class Compat_SmoothTerrain
     {
-        private const string Owner = "smoothterrain";
-        private const string ShaderTerrainClass = "ChaoticEnrico.SmoothTerrain.ShaderTerrain";
-        private const string ModClass = "ChaoticEnrico.SmoothTerrain.SmoothTerrainMod";
+        private const string Owner = "smoothterrain", Step = Owner + ".strips", Ground = "terrain.surface", Ours = "replaced:" + Owner;
 
-        private const int Window = 6;
+        internal const int Reach = 6;
 
-        private static bool enabled, failed;
-        private static Func<SectionLayer_Terrain, Section, bool> tryRegenerate;
-        private static Func<bool> shaderActive;
-        private static FieldInfo smoothableF, seeThroughF, fadeMaterialsF;
-        private static FieldInfo terrainsF, keysF, inBoundsF, coversFloorF, foundationF, snowDefsF;
+        internal static string Detail { get; private set; } = "off: not set up";
+        internal static bool On { get; private set; }
+        private static bool broken;
 
-        private static readonly FieldInfo LayerMap = AccessTools.Field(typeof(MapDrawLayer), "map");
-        private static readonly FieldInfo LayerSection = AccessTools.Field(typeof(SectionLayer), "section");
-        private static readonly FieldInfo SectionMap = AccessTools.Field(typeof(Section), "map");
-        private static readonly FieldInfo SectionBotLeft = AccessTools.Field(typeof(Section), "botLeft");
-        private static readonly FieldInfo SectionRect = AccessTools.Field(typeof(Section), "calculatedRect");
-        private static readonly Type WatergenLayer = AccessTools.TypeByName("Verse.SectionLayer_Watergen");
+        private static Func<bool> shaderActive, rimIrisActive;
+        private static FieldInfo smoothableField, seeThroughField;
+        private static FieldInfo terrainsField, keysField, inBoundsField, coversFloorField, foundationField, snowDefsField, hardEdgesField;
+        private static Type watergenType;
+        private static AccessTools.FieldRef<SectionLayer, Section> layerSection;
+        private static AccessTools.FieldRef<MapDrawer, Section[,]> drawerSections;
 
-        private static readonly ConditionalWeakTable<Map, Dictionary<(int, int, bool), Section>> sections =
-            new ConditionalWeakTable<Map, Dictionary<(int, int, bool), Section>>();
+        private static readonly StepResult<SmoothTerrainGround> grounds = new StepResult<SmoothTerrainGround>();
 
-        private static HashSet<Material> waterMaterials;
-        private static readonly HashSet<Material> landMaterials = new HashSet<Material>();
-
-        [ThreadStatic] private static HorizonSurface drawing;
-
-        public static string Enable(Harmony harmony)
+        internal sealed class Members
         {
-            Type shader = GenTypes.GetTypeInAnyAssembly(ShaderTerrainClass);
-            Type mod = GenTypes.GetTypeInAnyAssembly(ModClass);
-            Type scratch = shader == null ? null : AccessTools.Inner(shader, "Scratch");
-            if (shader == null || mod == null || scratch == null) return "ShaderTerrain not found";
+            internal MethodInfo ReadCells, VanillaCell, Quad, RedrawMaps, TerrainRegenerate;
+        }
 
-            MethodInfo tryRegen = AccessTools.Method(shader, "TryRegenerate", new[] { typeof(SectionLayer_Terrain), typeof(Section) });
-            MethodInfo active = AccessTools.PropertyGetter(mod, "ShaderActive");
-            MethodInfo readCells = AccessTools.Method(shader, "ReadCells");
-            MethodInfo drawSmooth = AccessTools.Method(shader, "DrawSmoothCell");
-            MethodInfo drawVanilla = AccessTools.Method(shader, "DrawVanillaCell");
-            MethodInfo drawQuad = AccessTools.Method(shader, "DrawQuad");
-            MethodInfo redrawMaps = AccessTools.Method(shader, "RedrawLoadedMaps");
-            smoothableF = AccessTools.Field(shader, "smoothable");
-            seeThroughF = AccessTools.Field(shader, "seeThrough");
-            fadeMaterialsF = AccessTools.Field(shader, "fadeMaterials");
-            terrainsF = AccessTools.Field(scratch, "terrains");
-            keysF = AccessTools.Field(scratch, "keys");
-            inBoundsF = AccessTools.Field(scratch, "inBounds");
-            coversFloorF = AccessTools.Field(scratch, "coversFloor");
-            foundationF = AccessTools.Field(scratch, "foundation");
-            snowDefsF = AccessTools.Field(scratch, "snowDefs");
-
-            if (tryRegen == null || active == null || readCells == null || drawSmooth == null || drawVanilla == null || drawQuad == null
-                || redrawMaps == null || smoothableF?.FieldType != typeof(bool[]) || seeThroughF?.FieldType != typeof(bool[])
-                || terrainsF?.FieldType != typeof(CellTerrain[]) || keysF?.FieldType != typeof(int[]) || inBoundsF?.FieldType != typeof(bool[])
-                || coversFloorF?.FieldType != typeof(bool[]) || foundationF?.FieldType != typeof(bool[]) || snowDefsF?.FieldType != typeof(TerrainDef[])
-                || !HasCell(drawSmooth) || !HasCell(drawVanilla) || !HasCell(drawQuad) || drawSmooth.ReturnType != typeof(bool)
-                || LayerMap == null || LayerSection == null || SectionMap == null || SectionBotLeft == null || SectionRect == null
-                || WatergenLayer == null || !typeof(SectionLayer_Terrain).IsAssignableFrom(WatergenLayer))
+        internal static string Enable(Harmony harmony)
+        {
+            On = false;
+            string problem;
+            try
             {
-                return "ShaderTerrain changed";
+                problem = Bind(out Members m);
+                if (problem == null)
+                {
+                    harmony.Patch(m.ReadCells, postfix: new HarmonyMethod(typeof(Compat_SmoothTerrain), nameof(ReadCellsPostfix)));
+                    harmony.Patch(m.VanillaCell, prefix: new HarmonyMethod(typeof(Compat_SmoothTerrain), nameof(VanillaCellPrefix)));
+                    harmony.Patch(m.Quad, prefix: new HarmonyMethod(typeof(Compat_SmoothTerrain), nameof(QuadPrefix)));
+                    harmony.Patch(m.RedrawMaps, postfix: new HarmonyMethod(typeof(Compat_SmoothTerrain), nameof(RedrawMapsPostfix)));
+                    harmony.Patch(m.TerrainRegenerate, prefix: new HarmonyMethod(typeof(Compat_SmoothTerrain), nameof(GuardPrefix)) { priority = Priority.Last },
+                        finalizer: new HarmonyMethod(typeof(Compat_SmoothTerrain), nameof(GuardFinalizer)));
+                    if (!HorizonExtensions.RegisterLayer(Owner, typeof(SectionLayer_Terrain), null, WantedGround, joinMapEdge: true, callDrawLayer: false)
+                        || !HorizonExtensions.RegisterLayer(Owner, watergenType, null, WantedDepth, joinMapEdge: true, callDrawLayer: true)
+                        || !HorizonExtensions.RegisterBuildStep(Owner, Step, BuildSteps,
+                            new[] { "terrain.top", "terrain.base", "surface.polluted", "surface.frozen", "water.covered" })
+                        || !HorizonExtensions.Replace(Owner, Ground))
+                        problem = "registration refused";
+                    else HorizonInfo.Observe(Owner, Changed);
+                }
             }
-            tryRegenerate = (Func<SectionLayer_Terrain, Section, bool>)Delegate.CreateDelegate(typeof(Func<SectionLayer_Terrain, Section, bool>), tryRegen);
-            shaderActive = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), active);
-
-            harmony.Patch(readCells, postfix: new HarmonyMethod(typeof(Compat_SmoothTerrain), nameof(ReadCellsPostfix)));
-            harmony.Patch(drawSmooth, prefix: new HarmonyMethod(typeof(Compat_SmoothTerrain), nameof(SmoothCellPrefix)));
-            harmony.Patch(drawVanilla, prefix: new HarmonyMethod(typeof(Compat_SmoothTerrain), nameof(CellPrefix)));
-            harmony.Patch(drawQuad, prefix: new HarmonyMethod(typeof(Compat_SmoothTerrain), nameof(CellPrefix)));
-            harmony.Patch(redrawMaps, postfix: new HarmonyMethod(typeof(Compat_SmoothTerrain), nameof(RedrawLoadedMapsPostfix)));
-            enabled = true;
+            catch (Exception ex)
+            {
+                Log.Error(IntegrationLog.Prefix + "Smooth Terrain outside the map could not be set up and stays off. " + ex);
+                problem = "setup failed: " + ex.GetType().Name;
+            }
+            if (problem != null)
+            {
+                Detail = "off: " + problem;
+                return problem;
+            }
+            broken = false;
+            On = true;
+            Detail = "on: in its shader mode Smooth Terrain draws the outside ground and water depth where there is something to smooth; elsewhere Endless Horizon";
+            HorizonInfo.Report(Owner, "outside", Detail);
             return null;
         }
 
-        private static bool HasCell(MethodInfo m) => Array.Exists(m.GetParameters(), p => p.Name == "c" && p.ParameterType == typeof(IntVec3));
-
-        private static bool Meshing => enabled && !failed && shaderActive();
-
-        internal static bool Active => Meshing && HorizonExtensions.StateOf(Owner) == "active";
-
-        internal static bool TryBuild(HorizonSurface surface, CellRect rect, bool depthPass, List<LayerSubMesh> into, HashSet<LayerSubMesh> water)
+        internal static string Bind(out Members m)
         {
-            if (!Active || HiddenByFog(surface, rect) || OneTerrain(surface, rect)) return false;
-            Map map = surface.Map;
-            SectionLayer_Terrain layer;
-            Section section;
-            try
-            {
-                section = ScratchSection(map, rect, depthPass);
-                layer = (SectionLayer_Terrain)RuntimeHelpers.GetUninitializedObject(depthPass ? WatergenLayer : typeof(SectionLayer_Terrain));
-                LayerMap.SetValue(layer, map);
-                LayerSection.SetValue(layer, section);
-                layer.subMeshes = new List<LayerSubMesh>();
-            }
-            catch (Exception ex)
-            {
-                Fail("Preparing a chunk for Smooth Terrain failed", ex);
-                return false;
-            }
-            bool drawn;
-            HorizonSurface before = drawing;
-            drawing = surface;
-            try
-            {
-                drawn = tryRegenerate(layer, section);
-            }
-            catch (Exception ex)
-            {
-                Fail("Smooth Terrain could not draw a chunk outside the map", ex);
-                drawn = false;
-            }
-            finally
-            {
-                drawing = before;
-            }
-            foreach (LayerSubMesh sm in layer.subMeshes)
-            {
-                if (drawn && sm.finalized && sm.tris.Count > 0)
-                {
-                    into.Add(sm);
-                    if (!depthPass && IsWater(map, sm.material)) water.Add(sm);
-                }
-                else if (sm.mesh != null)
-                {
-                    UnityEngine.Object.Destroy(sm.mesh);
-                }
-            }
-            return drawn;
+            m = new Members();
+            Type shader = AccessTools.TypeByName("ChaoticEnrico.SmoothTerrain.ShaderTerrain");
+            Type mod = AccessTools.TypeByName("ChaoticEnrico.SmoothTerrain.SmoothTerrainMod");
+            Type iris = AccessTools.TypeByName("ChaoticEnrico.SmoothTerrain.RimIrisWaterEffects");
+            Type patch = AccessTools.TypeByName("ChaoticEnrico.SmoothTerrain.SectionLayer_Terrain_Regenerate_Patch");
+            Type scratch = shader == null ? null : AccessTools.Inner(shader, "Scratch");
+            if (shader == null || mod == null || iris == null || patch == null || scratch == null) return "Smooth Terrain types not found";
+
+            MethodInfo own = AccessTools.Method(patch, "Prefix");
+            MethodInfo tryRegenerate = AccessTools.Method(shader, "TryRegenerate", new[] { typeof(SectionLayer_Terrain), typeof(Section) });
+            if (own == null || own.ReturnType != typeof(bool) || tryRegenerate == null || !tryRegenerate.IsStatic || tryRegenerate.ReturnType != typeof(bool))
+                return "Smooth Terrain's terrain prefix changed";
+            m.TerrainRegenerate = AccessTools.DeclaredMethod(typeof(SectionLayer_Terrain), "Regenerate", Type.EmptyTypes);
+            watergenType = AccessTools.TypeByName("Verse.SectionLayer_Watergen");
+            if (m.TerrainRegenerate == null || watergenType == null || !typeof(SectionLayer_Terrain).IsAssignableFrom(watergenType)
+                || watergenType.GetConstructor(new[] { typeof(Section) }) == null || AccessTools.DeclaredMethod(watergenType, "Regenerate", Type.EmptyTypes) != null)
+                return "SectionLayer_Watergen changed";
+
+            m.ReadCells = AccessTools.Method(shader, "ReadCells", new[] { scratch, typeof(Section), typeof(bool) });
+            if (m.ReadCells == null || !m.ReadCells.IsStatic || !Named(m.ReadCells, "s", "section", "loadMaterials")) return "ShaderTerrain.ReadCells changed";
+            if (WindowProblem(m.ReadCells) is string window) return window;
+            FieldInfo radius = AccessTools.Field(shader, "DependencyRadius");
+            if (radius == null || !radius.IsLiteral || !(radius.GetRawConstantValue() is int r) || r != Reach) return "Smooth Terrain's reach changed";
+            m.VanillaCell = AccessTools.Method(shader, "DrawVanillaCell");
+            if (m.VanillaCell == null || !Has(m.VanillaCell, "s", scratch) || !Has(m.VanillaCell, "x", typeof(int)) || !Has(m.VanillaCell, "z", typeof(int))
+                || !Has(m.VanillaCell, "w", typeof(int)))
+                return "ShaderTerrain.DrawVanillaCell changed";
+            m.Quad = AccessTools.Method(shader, "DrawQuad", new[] { typeof(SectionLayer_Terrain), typeof(CellTerrain), typeof(IntVec3), typeof(float) });
+            if (m.Quad == null || !Has(m.Quad, "terrain", typeof(CellTerrain))) return "ShaderTerrain.DrawQuad changed";
+            m.RedrawMaps = AccessTools.Method(shader, "RedrawLoadedMaps", Type.EmptyTypes);
+            if (m.RedrawMaps == null || !m.RedrawMaps.IsStatic) return "ShaderTerrain.RedrawLoadedMaps missing";
+
+            smoothableField = AccessTools.Field(shader, "smoothable");
+            seeThroughField = AccessTools.Field(shader, "seeThrough");
+            if (smoothableField?.FieldType != typeof(bool[]) || !smoothableField.IsStatic || seeThroughField?.FieldType != typeof(bool[]) || !seeThroughField.IsStatic)
+                return "ShaderTerrain's terrain table changed";
+            terrainsField = Field(scratch, "terrains", typeof(CellTerrain[]));
+            snowDefsField = Field(scratch, "snowDefs", typeof(TerrainDef[]));
+            keysField = Field(scratch, "keys", typeof(int[]));
+            inBoundsField = Field(scratch, "inBounds", typeof(bool[]));
+            coversFloorField = Field(scratch, "coversFloor", typeof(bool[]));
+            foundationField = Field(scratch, "foundation", typeof(bool[]));
+            hardEdgesField = AccessTools.Field(scratch, "hardEdges");
+            if (terrainsField == null || snowDefsField == null || keysField == null || inBoundsField == null || coversFloorField == null
+                || foundationField == null || hardEdgesField == null || hardEdgesField.FieldType.IsValueType)
+                return "ShaderTerrain's scratch changed";
+
+            MethodInfo active = AccessTools.PropertyGetter(mod, "ShaderActive"), irisActive = AccessTools.PropertyGetter(iris, "Active");
+            if (active == null || !active.IsStatic || active.ReturnType != typeof(bool) || irisActive == null || !irisActive.IsStatic || irisActive.ReturnType != typeof(bool))
+                return "Smooth Terrain's mode switch changed";
+            shaderActive = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), active);
+            rimIrisActive = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), irisActive);
+            layerSection = AccessTools.FieldRefAccess<SectionLayer, Section>("section");
+            drawerSections = AccessTools.FieldRefAccess<MapDrawer, Section[,]>("sections");
+            return null;
         }
 
-        private static bool HiddenByFog(HorizonSurface surface, CellRect rect)
+        private static FieldInfo Field(Type type, string name, Type shape)
         {
-            if (!HorizonSettings.Current.fog || HorizonDebug.HideFog) return false;
-            float covered = FogRamp.CoveredFrom(surface.FogStart, surface.Ring, FogRamp.HiddenAlpha);
-            HorizonDomain domain = surface.Domain;
-            foreach (IntVec3 c in rect)
-            {
-                if (domain.Drawn(c) && domain.Steps(c) <= covered) return false;
-            }
+            FieldInfo f = AccessTools.Field(type, name);
+            return f != null && !f.IsStatic && f.FieldType == shape ? f : null;
+        }
+
+        private static bool Named(MethodInfo method, params string[] names)
+        {
+            ParameterInfo[] p = method.GetParameters();
+            if (p.Length != names.Length) return false;
+            for (int i = 0; i < p.Length; i++)
+                if (p[i].Name != names[i]) return false;
             return true;
         }
 
-        private const int SmoothReach = 3;
+        private static bool Has(MethodInfo method, string name, Type type) =>
+            Array.Exists(method.GetParameters(), p => p.Name == name && p.ParameterType == type);
 
-        private static bool OneTerrain(HorizonSurface surface, CellRect rect)
+        internal static string WindowProblem(MethodInfo readCells)
         {
-            HorizonDomain domain = surface.Domain;
-            TerrainDef only = null;
-            bool polluted = false;
-            foreach (IntVec3 c in rect.ExpandedBy(SmoothReach))
+            int six = 0, twelve = 0;
+            foreach (CodeInstruction i in PatchProcessor.GetOriginalInstructions(readCells))
             {
-                if (!domain.InGrid(c)) continue;
-                if (!domain.Drawn(c)) return false;
-                TerrainDef def = surface.Top(c);
-                if (def == null || surface.OutsideRock(c.x, c.z) || surface.HasFoundation(c)) return false;
-                bool dirty = surface.Polluted(c);
-                if (only == null)
+                if (i.opcode == OpCodes.Ldc_I4_6) six++;
+                else if ((i.opcode == OpCodes.Ldc_I4_S || i.opcode == OpCodes.Ldc_I4) && Convert.ToInt32(i.operand) == 12) twelve++;
+            }
+            return six >= 2 && twelve >= 2 ? null : "ShaderTerrain.ReadCells reads another window";
+        }
+
+        private static bool Presenting() => On && !broken && shaderActive() && !rimIrisActive()
+            && HorizonExtensions.StateOf(Owner) == "active" && HorizonExtensions.StateOf(Ground) == Ours;
+
+        private static bool TakenOver(string id) => HorizonExtensions.StateOf(id).StartsWith("replaced:", StringComparison.Ordinal);
+
+        private static bool[] Smoothable => (bool[])smoothableField.GetValue(null);
+        private static bool[] SeeThrough => (bool[])seeThroughField.GetValue(null);
+
+        private static IEnumerable<bool> BuildSteps(Map map)
+        {
+            if (!Presenting())
+            {
+                grounds.Made(map, null);
+                yield break;
+            }
+            var g = new SmoothTerrainGround(HorizonSpace.Bounds(map));
+            foreach (bool step in g.ReadSteps(map)) yield return step;
+            grounds.Made(map, g);
+        }
+
+        private static void Changed(Map map, string id, CellRect area)
+        {
+            if (id == Step)
+            {
+                grounds.Shown(map);
+                SmoothTerrainGround g = grounds.Current(map);
+                HorizonInfo.Report(Owner, "strips", g == null ? "none" : g.Strips + " drawn by Smooth Terrain");
+            }
+            else if (id == "disposed") grounds.Disposed(map);
+        }
+
+        private static bool WantedGround(Map map, CellRect rect) => Wanted(map, rect, false);
+
+        private static bool WantedDepth(Map map, CellRect rect) => Wanted(map, rect, true);
+
+        private static bool Wanted(Map map, CellRect rect, bool depth)
+        {
+            if (!Presenting()) return false;
+            SmoothTerrainGround g = grounds.Building(map);
+            if (g == null) return false;
+            if (g.Any(rect, SmoothTerrainGround.Playable)) return HorizonInfo.IsActive(map) && g.Any(rect.ExpandedBy(Reach), SmoothTerrainGround.Covered);
+            if (!g.Decided.TryGetValue(rect, out byte d))
+            {
+                bool made = g.Decide(rect, Reach, Smoothable, SeeThrough, TakenOver("water.surface"), out bool water);
+                d = (byte)((made ? 1 : 0) | (water ? 2 : 0));
+                g.Decided[rect] = d;
+                if (made)
                 {
-                    only = def;
-                    polluted = dirty;
-                }
-                else if (def != only || dirty != polluted)
-                {
-                    return false;
+                    g.MarkCovered(rect);
+                    g.Strips++;
                 }
             }
-            return only != null;
+            return depth ? d == 3 && !TakenOver("water.depth") : (d & 1) != 0;
         }
 
-        private static Section ScratchSection(Map map, CellRect rect, bool depthPass)
+        private static CellTerrain[] stripCells;
+
+        private static bool StripOf(Map map, Section section, out bool own)
         {
-            Dictionary<(int, int, bool), Section> byRect = sections.GetValue(map, _ => new Dictionary<(int, int, bool), Section>());
-            if (byRect.TryGetValue((rect.minX, rect.minZ, depthPass), out Section section)) return section;
-            section = (Section)RuntimeHelpers.GetUninitializedObject(typeof(Section));
-            SectionMap.SetValue(section, map);
-            SectionBotLeft.SetValue(section, new IntVec3(rect.minX, 0, rect.minZ));
-            // Section.CellRect returns this once set, instead of clipping a fresh rect to the map.
-            SectionRect.SetValue(section, rect);
-            byRect[(rect.minX, rect.minZ, depthPass)] = section;
-            return section;
+            own = OwnSection(map, section);
+            return !own && HorizonInfo.IsBuilding(map);
         }
 
-        private static void ReadCellsPostfix(object s, Section section, bool loadMaterials)
+        private static bool OwnSection(Map map, Section section)
         {
-            if (!enabled || failed || s == null || section?.map == null) return;
+            Section[,] own = map.mapDrawer == null ? null : drawerSections(map.mapDrawer);
+            IntVec3 at = section.botLeft;
+            if (own == null || at.x < 0 || at.z < 0) return false;
+            int ix = at.x / Section.Size, iz = at.z / Section.Size;
+            return ix < own.GetLength(0) && iz < own.GetLength(1) && own[ix, iz] == section;
+        }
+
+        public static void ReadCellsPostfix(object s, Section section, bool loadMaterials)
+        {
+            if (loadMaterials) stripCells = null;
+            if (!On || broken || s == null || section?.map == null || !UnityData.IsInMainThread) return;
             Map map = section.map;
-            HorizonSurface surface = drawing;
-            bool own = surface != null && surface.Map == map;
-            CellRect rect = section.CellRect;
-            int x0 = rect.minX - Window, z0 = rect.minZ - Window, w = rect.Width + 2 * Window, h = rect.Height + 2 * Window;
-            if (!own)
-            {
-                if (x0 >= 0 && z0 >= 0 && x0 + w <= map.Size.x && z0 + h <= map.Size.z) return;
-                if (HorizonExtensions.StateOf(Owner) != "active") return;
-                surface = EdgeRock.SurfaceFor(map);
-                if (surface == null || !surface.Built) return;
-            }
+            bool strip = StripOf(map, section, out bool own);
+            if (!strip && !own) return;
             try
             {
-                Fill(s, surface, own, x0, z0, w, h, loadMaterials);
+                if (strip) FillStrip(s, map, section.CellRect, loadMaterials);
+                else if (!HorizonInfo.IsBuilding(map)) FillEdge(s, map, section.CellRect, loadMaterials);
             }
             catch (Exception ex)
             {
-                Fail("Reading the ring's land for Smooth Terrain failed", ex);
+                Break("filling Smooth Terrain's cells from the outside failed", ex);
+                if (strip) throw;
             }
         }
 
-        private static void Fill(object s, HorizonSurface surface, bool own, int x0, int z0, int w, int h, bool loadMaterials)
+        internal sealed class Cells
         {
-            var smoothable = (bool[])smoothableF.GetValue(null);
-            var seeThrough = (bool[])seeThroughF.GetValue(null);
-            var terrains = (CellTerrain[])terrainsF.GetValue(s);
-            var keys = (int[])keysF.GetValue(s);
-            var inBounds = (bool[])inBoundsF.GetValue(s);
-            var coversFloor = (bool[])coversFloorF.GetValue(s);
-            var foundation = (bool[])foundationF.GetValue(s);
-            var snowDefs = (TerrainDef[])snowDefsF.GetValue(s);
-            if (smoothable == null || seeThrough == null || keys == null || inBounds == null || coversFloor == null || foundation == null) return;
-            bool SeeThrough(TerrainDef d) => d != null && d.index < seeThrough.Length && seeThrough[d.index];
-            HorizonDomain domain = surface.Domain;
-            Map map = surface.Map;
-            for (int zi = 0; zi < h; zi++)
+            internal CellTerrain[] Terrains;
+            internal int[] Keys;
+            internal bool[] InBounds, CoversFloor, Foundation;
+            internal TerrainDef[] SnowDefs;
+        }
+
+        internal static Cells Read(object s, bool loadMaterials, int n)
+        {
+            var c = new Cells
             {
-                for (int xi = 0; xi < w; xi++)
-                {
-                    var c = new IntVec3(x0 + xi, 0, z0 + zi);
-                    if (!domain.Drawn(c) || !own && c.InBounds(map)) continue;
-                    TerrainDef def = surface.Top(c);
-                    if (SeeThrough(def)) def = surface.Ground(c);
-                    if (def == null) continue;
-                    int i = xi + zi * w;
-                    if (i >= keys.Length) return;
-                    bool smooth = def.index < smoothable.Length && smoothable[def.index];
-                    inBounds[i] = true;
-                    if (loadMaterials && terrains != null) terrains[i] = new CellTerrain(def, surface.Polluted(c), 0f, 0f, null);
-                    if (!smooth && !loadMaterials)
+                Terrains = (CellTerrain[])terrainsField.GetValue(s), Keys = (int[])keysField.GetValue(s), InBounds = (bool[])inBoundsField.GetValue(s),
+                CoversFloor = (bool[])coversFloorField.GetValue(s), Foundation = (bool[])foundationField.GetValue(s),
+                SnowDefs = loadMaterials ? null : (TerrainDef[])snowDefsField.GetValue(s),
+            };
+            if (c.Terrains == null || c.Keys == null || c.InBounds == null || c.CoversFloor == null || c.Foundation == null
+                || c.Terrains.Length < n || c.Keys.Length < n || c.InBounds.Length < n || c.CoversFloor.Length < n || c.Foundation.Length < n
+                || !loadMaterials && (c.SnowDefs == null || c.SnowDefs.Length < n))
+                throw new InvalidOperationException("Smooth Terrain's scratch is smaller than its window");
+            return c;
+        }
+
+        private static void FillStrip(object s, Map map, CellRect rect, bool loadMaterials)
+        {
+            SmoothTerrainGround g = grounds.Building(map) ?? throw new InvalidOperationException("no outside ground was read for this strip");
+#if EH_DEV
+            if (loadMaterials) CountWindow(g, grounds.Current(map), rect);
+#endif
+            Cells c = Read(s, loadMaterials, WindowCells(rect));
+            FillWindow(g, c, rect, loadMaterials, false, Smoothable, SeeThrough);
+            if (!loadMaterials) return;
+            hardEdgesField.SetValue(s, null);
+            stripCells = c.Terrains;
+        }
+
+#if EH_DEV
+        private static int windowsSame, windowsChanged;
+
+        private static void CountWindow(SmoothTerrainGround building, SmoothTerrainGround shown, CellRect rect)
+        {
+            bool same = shown != null && shown.Bounds == building.Bounds;
+            if (same)
+            {
+                CellRect window = rect.ExpandedBy(Reach);
+                const byte mask = unchecked((byte)~SmoothTerrainGround.Covered);
+                for (int z = window.minZ; z <= window.maxZ && same; z++)
+                    for (int x = window.minX; x <= window.maxX && same; x++)
                     {
-                        keys[i] = -1;
-                        continue;
+                        int at = building.IndexOf(x, z);
+                        if (at < 0) continue;
+                        same = building.Top[at] == shown.Top[at] && (building.Flags[at] & mask) == (shown.Flags[at] & mask);
                     }
-                    bool rock = surface.OutsideRock(c.x, c.z);
-                    TerrainDef bridge = surface.HasFoundation(c) ? surface.Floor(c) : null;
-                    bool solidFoundation = bridge != null && !SeeThrough(bridge);
-                    coversFloor[i] = rock;
-                    foundation[i] = solidFoundation;
-                    keys[i] = smooth && !rock && !solidFoundation ? def.index : -1;
-                    if (!loadMaterials && snowDefs != null && i < snowDefs.Length) snowDefs[i] = def;
-                }
             }
+            if (same) windowsSame++;
+            else windowsChanged++;
+            HorizonInfo.Report(Owner, "dev strip windows", $"changed={windowsChanged} same={windowsSame}");
+        }
+#endif
+
+        private static void FillEdge(object s, Map map, CellRect rect, bool loadMaterials)
+        {
+            if (!Presenting() || !HorizonInfo.IsActive(map)) return;
+            SmoothTerrainGround g = grounds.Current(map);
+            if (g == null) return;
+            int n = WindowCells(rect);
+            var inBounds = (bool[])inBoundsField.GetValue(s);
+            if (inBounds == null || inBounds.Length < n) throw new InvalidOperationException("Smooth Terrain's scratch is smaller than its window");
+            if (Array.IndexOf(inBounds, false, 0, n) < 0) return;
+            FillWindow(g, Read(s, loadMaterials, n), rect, loadMaterials, true, Smoothable, SeeThrough);
         }
 
-        private static bool Skips(IntVec3 c)
-        {
-            HorizonSurface surface = drawing;
-            return surface != null && (!surface.Domain.Drawn(c) || surface.Top(c) == null);
-        }
+        internal static int WindowCells(CellRect rect) => (rect.Width + 2 * Reach) * (rect.Height + 2 * Reach);
 
-        private static bool CellPrefix(IntVec3 c) => !Skips(c);
-
-        private static bool SmoothCellPrefix(IntVec3 c, ref bool __result)
+        internal static void FillWindow(SmoothTerrainGround g, Cells c, CellRect rect, bool loadMaterials, bool mapSection, bool[] smoothable, bool[] seeThrough)
         {
-            if (!Skips(c)) return true;
-            __result = true;
-            return false;
-        }
-
-        private static void RedrawLoadedMapsPostfix()
-        {
-            waterMaterials = null;
-            landMaterials.Clear();
-            HorizonRegistry.InvalidateAll();
-        }
-
-        internal static void RedrawSeam(Map map, HorizonDomain domain)
-        {
-            if (!enabled || failed || map?.mapDrawer == null || !shaderActive()) return;
-            ulong terrain = (ulong)MapMeshFlagDefOf.Terrain;
-            for (int z = 0; z < domain.H; z++)
+            int x0 = rect.minX - Reach, z0 = rect.minZ - Reach, w = rect.Width + 2 * Reach, n = WindowCells(rect);
+            byte wanted = mapSection ? (byte)(SmoothTerrainGround.Outside | SmoothTerrainGround.Covered) : SmoothTerrainGround.Outside;
+            for (int i = 0; i < n; i++)
             {
-                for (int x = 0; x < domain.W; x++)
-                {
-                    if (domain.NearEdge(x, z, Window + 1)) map.mapDrawer.MapMeshDirty(new IntVec3(x, 0, z), terrain, false, false);
-                }
+                if (mapSection && c.InBounds[i]) continue;
+                int at = g.IndexOf(x0 + i % w, z0 + i / w);
+                if (at >= 0 && (g.Flags[at] & wanted) == wanted)
+                    g.Fill(at, i, c.Terrains, c.Keys, c.InBounds, c.CoversFloor, c.Foundation, c.SnowDefs, loadMaterials, smoothable, seeThrough);
+                else if (!c.InBounds[i])
+                    SmoothTerrainGround.Clear(i, c.Terrains, c.Keys, c.InBounds, c.CoversFloor, c.Foundation, c.SnowDefs, loadMaterials);
             }
         }
 
-        private static bool IsWater(Map map, Material mat)
+        public static bool VanillaCellPrefix(int x, int z, int w)
         {
-            if (mat == null) return false;
-            if (waterMaterials == null)
-            {
-                waterMaterials = new HashSet<Material>();
-                foreach (TerrainDef def in DefDatabase<TerrainDef>.AllDefsListForReading)
-                {
-                    if (!def.IsWater) continue;
-                    waterMaterials.Add(map.terrainGrid.GetMaterial(def, false, null));
-                    if (def.graphicPolluted != BaseContent.BadGraphic) waterMaterials.Add(map.terrainGrid.GetMaterial(def, true, null));
-                }
-            }
-            if (waterMaterials.Contains(mat)) return true;
-            if (landMaterials.Contains(mat)) return false;
-            if (fadeMaterialsF?.GetValue(null) is Dictionary<(Material, int), Material> fades)
-            {
-                foreach (KeyValuePair<(Material, int), Material> kv in fades)
-                {
-                    if (kv.Value == mat && waterMaterials.Contains(kv.Key.Item1))
-                    {
-                        waterMaterials.Add(mat);
-                        return true;
-                    }
-                }
-            }
-
-            landMaterials.Add(mat);
-            return false;
+            CellTerrain[] cells = stripCells;
+            if (cells == null) return true;
+            int i = x + z * w;
+            return i < 0 || i >= cells.Length || cells[i].def != null;
         }
 
-        private static void Fail(string what, Exception ex)
+        public static bool QuadPrefix(CellTerrain terrain) => stripCells == null || terrain.def != null;
+
+        public static bool GuardPrefix(SectionLayer_Terrain __instance, bool __runOriginal)
         {
-            if (failed) return;
-            failed = true;
-            Log.Error(IntegrationLog.Prefix + what + "; the ring goes back to its own terrain drawing.\n" + ex);
-            HorizonRegistry.InvalidateAll();
+            if (!__runOriginal || !On) return __runOriginal;
+            Type type = __instance.GetType();
+            if (type != typeof(SectionLayer_Terrain) && type != watergenType) return true;
+            Section section = layerSection(__instance);
+            Map map = section?.map;
+            if (map == null || !StripOf(map, section, out _)) return true;
+            throw new InvalidOperationException("Smooth Terrain did not draw an outside strip of Endless Horizon (see the log above)");
+        }
+
+        public static Exception GuardFinalizer(Exception __exception)
+        {
+            stripCells = null;
+            return __exception;
+        }
+
+        public static void RedrawMapsPostfix()
+        {
+            if (!On) return;
+            try { AskAgain(); }
+            catch (Exception ex)
+            {
+                Log.ErrorOnce(IntegrationLog.Prefix + "Smooth Terrain outside: following its redraw failed; the outside follows at the next rebuild. " + ex, 0x45485354);
+            }
+        }
+
+        private static void AskAgain()
+        {
+            if (Current.Game == null) return;
+            foreach (Map map in Find.Maps)
+                if (map != null && HorizonInfo.IsBuilt(map)) HorizonInfo.RequestRefresh(map, Owner, HorizonSpace.Bounds(map));
+        }
+
+        private static void Break(string what, Exception ex)
+        {
+            if (!broken) Log.Error(IntegrationLog.Prefix + "Smooth Terrain outside: " + what + "; the outside ground goes back to Endless Horizon for this session. " + ex);
+            broken = true;
+            Detail = "off: " + what + " (see the log)";
+            HorizonInfo.Report(Owner, "outside", Detail);
+            try { AskAgain(); }
+            catch (Exception again) { Log.ErrorOnce(IntegrationLog.Prefix + "Smooth Terrain outside: handing the strips back failed. " + again, 0x45485355); }
         }
     }
 }

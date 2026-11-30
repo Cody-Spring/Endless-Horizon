@@ -18,21 +18,34 @@ namespace EndlessHorizon
         private readonly bool depthPass;
         public readonly List<LayerSubMesh> subMeshes = new List<LayerSubMesh>();
         private readonly HashSet<LayerSubMesh> water = new HashSet<LayerSubMesh>();
+        private readonly IReadOnlyList<CellRect> parts;
+        private readonly List<int> subPart = new List<int>();
         public int VertexCount;
         public bool HasGeometry;
 
-        public HorizonChunk(HorizonSurface surface, CellRect rect, bool depthPass)
+        public HorizonChunk(HorizonSurface surface, CellRect rect, bool depthPass, IReadOnlyList<CellRect> parts = null)
         {
             map = surface.Map;
             Rect = rect;
             this.surface = surface;
             domain = surface.Domain;
             this.depthPass = depthPass;
+            this.parts = parts;
         }
 
         private Map Map => map;
 
-        private LayerSubMesh GetSubMesh(Material material)
+        private int PartOf(IntVec3 c)
+        {
+            if (parts == null) return -1;
+            for (int i = 0; i < parts.Count; i++)
+            {
+                if (parts[i].Contains(c)) return i;
+            }
+            return -1;
+        }
+
+        private LayerSubMesh GetSubMesh(Material material, int part = -1)
         {
             if (material == null)
             {
@@ -40,27 +53,39 @@ namespace EndlessHorizon
             }
             for (int i = 0; i < subMeshes.Count; i++)
             {
-                if (subMeshes[i].material == material)
+                if (subMeshes[i].material == material && subPart[i] == part)
                 {
                     return subMeshes[i];
                 }
             }
             var sm = new LayerSubMesh(new Mesh(), material);
             subMeshes.Add(sm);
+            subPart.Add(part);
             return sm;
         }
 
-        public void DrawLayer(bool waterSurface = true)
+        public int DrawLayer(bool waterSurface = true, Predicate<CellRect> drawPart = null, bool unparted = true)
         {
+            int drawn = 0;
             for (int i = 0; i < subMeshes.Count; i++)
             {
                 LayerSubMesh sm = subMeshes[i];
-                if (sm.finalized && !sm.disabled && (waterSurface || !water.Contains(sm)))
+                if (!sm.finalized || sm.disabled || !waterSurface && water.Contains(sm))
                 {
-                    Graphics.DrawMesh(sm.mesh, Matrix4x4.identity, sm.material, sm.renderLayer);
+                    continue;
                 }
+                if (!Draws(subPart[i], parts, drawPart, unparted))
+                {
+                    continue;
+                }
+                Graphics.DrawMesh(sm.mesh, Matrix4x4.identity, sm.material, sm.renderLayer);
+                drawn++;
             }
+            return drawn;
         }
+
+        internal static bool Draws(int part, IReadOnlyList<CellRect> parts, Predicate<CellRect> drawPart, bool unparted) =>
+            part < 0 ? unparted : drawPart == null || drawPart(parts[part]);
 
         public void Dispose()
         {
@@ -69,6 +94,7 @@ namespace EndlessHorizon
                 UnityEngine.Object.Destroy(sm.mesh);
             }
             subMeshes.Clear();
+            subPart.Clear();
             water.Clear();
         }
 
@@ -114,6 +140,7 @@ namespace EndlessHorizon
                 return;
             }
             Map m = Map;
+            var nearPart = new int[8];
             foreach (IntVec3 c in Rect)
             {
                 if (!domain.OnEdge(c))
@@ -131,6 +158,7 @@ namespace EndlessHorizon
                 {
                     IntVec3 nc = c + GenAdj.AdjacentCellsAroundBottom[i];
                     outside[i] = domain.Drawn(nc);
+                    nearPart[i] = outside[i] ? PartOf(nc) : -1;
                     if (outside[i] || domain.Inside(nc))
                     {
                         around[i] = TerrainAt(nc, true);
@@ -152,54 +180,75 @@ namespace EndlessHorizon
                 }
                 foreach (CellTerrain blend in blends)
                 {
-                    LayerSubMesh fm = GetSubMesh(MaterialFor(blend));
-                    if (fm == null)
+                    Material material = MaterialFor(blend);
+                    if (material == null)
                     {
                         continue;
                     }
-                    for (int j = 0; j < 8; j++)
+                    for (int first = 0; first < 8; first++)
                     {
-                        fanOn[j] = false;
-                    }
-                    for (int k = 0; k < 8; k++)
-                    {
-                        if (!outside[k] || !around[k].Equals(blend))
+                        if (!outside[first] || !around[first].Equals(blend) || SeenBefore(first, blend, around, outside, nearPart))
                         {
                             continue;
                         }
-                        if (k % 2 == 0)
-                        {
-                            fanOn[(k + 7) % 8] = true;
-                            fanOn[k] = true;
-                            fanOn[(k + 1) % 8] = true;
-                        }
-                        else
-                        {
-                            fanOn[k] = true;
-                        }
-                    }
-                    int n = fm.verts.Count;
-                    fm.verts.Add(new Vector3(c.x + 0.5f, 0f, c.z));
-                    fm.verts.Add(new Vector3(c.x, 0f, c.z));
-                    fm.verts.Add(new Vector3(c.x, 0f, c.z + 0.5f));
-                    fm.verts.Add(new Vector3(c.x, 0f, c.z + 1));
-                    fm.verts.Add(new Vector3(c.x + 0.5f, 0f, c.z + 1));
-                    fm.verts.Add(new Vector3(c.x + 1, 0f, c.z + 1));
-                    fm.verts.Add(new Vector3(c.x + 1, 0f, c.z + 0.5f));
-                    fm.verts.Add(new Vector3(c.x + 1, 0f, c.z));
-                    fm.verts.Add(new Vector3(c.x + 0.5f, 0f, c.z + 0.5f));
-                    for (int l = 0; l < 8; l++)
-                    {
-                        fm.colors.Add(WithAlpha(fanOn[l], 1f));
-                    }
-                    fm.colors.Add(WithAlpha(false, 1f));
-                    for (int t = 0; t < 8; t++)
-                    {
-                        fm.tris.Add(n + t);
-                        fm.tris.Add(n + (t + 1) % 8);
-                        fm.tris.Add(n + 8);
+                        AddSeamFan(c, GetSubMesh(material, nearPart[first]), blend, nearPart[first], around, outside, nearPart, fanOn);
                     }
                 }
+            }
+        }
+
+        internal static bool SeenBefore(int k, CellTerrain blend, CellTerrain[] around, bool[] outside, int[] nearPart)
+        {
+            for (int i = 0; i < k; i++)
+            {
+                if (outside[i] && around[i].Equals(blend) && nearPart[i] == nearPart[k]) return true;
+            }
+            return false;
+        }
+
+        internal static void AddSeamFan(IntVec3 c, LayerSubMesh fm, CellTerrain blend, int part, CellTerrain[] around, bool[] outside, int[] nearPart, bool[] fanOn)
+        {
+            for (int j = 0; j < 8; j++)
+            {
+                fanOn[j] = false;
+            }
+            for (int k = 0; k < 8; k++)
+            {
+                if (!outside[k] || !around[k].Equals(blend) || nearPart[k] != part)
+                {
+                    continue;
+                }
+                if (k % 2 == 0)
+                {
+                    fanOn[(k + 7) % 8] = true;
+                    fanOn[k] = true;
+                    fanOn[(k + 1) % 8] = true;
+                }
+                else
+                {
+                    fanOn[k] = true;
+                }
+            }
+            int n = fm.verts.Count;
+            fm.verts.Add(new Vector3(c.x + 0.5f, 0f, c.z));
+            fm.verts.Add(new Vector3(c.x, 0f, c.z));
+            fm.verts.Add(new Vector3(c.x, 0f, c.z + 0.5f));
+            fm.verts.Add(new Vector3(c.x, 0f, c.z + 1));
+            fm.verts.Add(new Vector3(c.x + 0.5f, 0f, c.z + 1));
+            fm.verts.Add(new Vector3(c.x + 1, 0f, c.z + 1));
+            fm.verts.Add(new Vector3(c.x + 1, 0f, c.z + 0.5f));
+            fm.verts.Add(new Vector3(c.x + 1, 0f, c.z));
+            fm.verts.Add(new Vector3(c.x + 0.5f, 0f, c.z + 0.5f));
+            for (int l = 0; l < 8; l++)
+            {
+                fm.colors.Add(WithAlpha(fanOn[l], 1f));
+            }
+            fm.colors.Add(WithAlpha(false, 1f));
+            for (int t = 0; t < 8; t++)
+            {
+                fm.tris.Add(n + t);
+                fm.tris.Add(n + (t + 1) % 8);
+                fm.tris.Add(n + 8);
             }
         }
 
@@ -247,11 +296,6 @@ namespace EndlessHorizon
         public void Regenerate()
         {
             Dispose();
-            if (Compat_SmoothTerrain.TryBuild(surface, Rect, depthPass, subMeshes, water))
-            {
-                Finish(alreadyFinalized: true);
-                return;
-            }
             Map m = Map;
             float y = AltitudeLayer.Terrain.AltitudeFor();
             var around = new CellTerrain[8];
@@ -268,7 +312,8 @@ namespace EndlessHorizon
                 {
                     continue;
                 }
-                LayerSubMesh sm = GetSubMesh(self.def.dontRender ? (depthPass ? null : MatBases.ShadowMask) : MaterialFor(self));
+                int part = PartOf(c);
+                LayerSubMesh sm = GetSubMesh(self.def.dontRender ? (depthPass ? null : MatBases.ShadowMask) : MaterialFor(self), part);
                 if (sm != null)
                 {
                     if (self.def.IsWater) water.Add(sm);
@@ -308,7 +353,7 @@ namespace EndlessHorizon
                 }
                 foreach (CellTerrain blend in blends)
                 {
-                    LayerSubMesh fm = GetSubMesh(MaterialFor(blend));
+                    LayerSubMesh fm = GetSubMesh(MaterialFor(blend), part);
                     if (fm == null)
                     {
                         continue;
@@ -359,22 +404,22 @@ namespace EndlessHorizon
             }
             AddSeamFans(around, blends, fanOn);
             if (!depthPass) AddBridgeProps();
-            Finish(alreadyFinalized: false);
-        }
-
-        private void Finish(bool alreadyFinalized)
-        {
             VertexCount = 0;
             foreach (LayerSubMesh sm in subMeshes)
             {
                 VertexCount += sm.verts.Count;
             }
             HasGeometry = VertexCount > 0;
-            subMeshes.RemoveAll(sm => sm.verts.Count == 0);
+            for (int i = subMeshes.Count - 1; i >= 0; i--)
+            {
+                if (subMeshes[i].verts.Count > 0) continue;
+                subMeshes.RemoveAt(i);
+                subPart.RemoveAt(i);
+            }
             Bounds bounds = Rect.ExpandedBy(2).ToBounds();
             foreach (LayerSubMesh sm in subMeshes)
             {
-                if (!alreadyFinalized) sm.FinalizeMesh(MeshParts.All);
+                sm.FinalizeMesh(MeshParts.All);
                 sm.mesh.bounds = bounds;
             }
             if (depthPass)

@@ -61,9 +61,12 @@ namespace EndlessHorizon
 
         internal const string WaterSurface = "water.surface", WaterDepth = "water.depth";
 
+        internal const string TerrainSurface = "terrain.surface";
+
         internal static readonly string[] Replacements =
         {
-            "waves", "livingwaters", "quietwonders", "weatherreimagined", "realisticrain", "scatteredstones", "smoothterrain", WaterSurface, WaterDepth,
+            "waves", "livingwaters", "quietwonders", "weatherreimagined", "realisticrain", "scatteredstones", "smoothterrain",
+            WaterSurface, WaterDepth, TerrainSurface,
         };
 
         internal const string Before = "before", AfterTerrain = "afterTerrain", BeforeLighting = "beforeLighting", BeforeFog = "beforeFog", After = "after";

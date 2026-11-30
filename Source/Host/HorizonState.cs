@@ -335,7 +335,7 @@ namespace EndlessHorizon
                     {
                         continue;
                     }
-                    var chunk = new HorizonChunk(Surface, rect, false);
+                    var chunk = NewChunk(rect, false);
                     buildPhase = "terrain chunk";
                     terrainChunks.Add(chunk);
                     chunk.Regenerate();
@@ -372,7 +372,7 @@ namespace EndlessHorizon
                     if (depth && Field.AnyWaterIn(rect))
                     {
                         buildPhase = "depth chunk";
-                        var depthChunk = new HorizonChunk(Surface, rect, true);
+                        var depthChunk = NewChunk(rect, true);
                         depthChunks.Add(depthChunk);
                         depthChunk.Regenerate();
                         if (!depthChunk.HasGeometry) { depthChunks.Remove(depthChunk); depthChunk.Dispose(); }
@@ -394,6 +394,48 @@ namespace EndlessHorizon
         }
 
         private static int FloorTo(int v, int step) => (int)Math.Floor(v / (double)step) * step;
+
+        private Dictionary<(int x, int z), List<CellRect>> stripsByBlock;
+
+        private HorizonChunk NewChunk(CellRect rect, bool depth) => new HorizonChunk(Surface, rect, depth, PartsOf(rect));
+
+        private IReadOnlyList<CellRect> PartsOf(CellRect rect)
+        {
+            if (!ExtensionRegistry.Taken(Vocabulary.TerrainSurface)) return null;
+            stripsByBlock ??= StripsByBlock(Domain.StripRects(Section.Size));
+            return PartsNear(stripsByBlock, rect);
+        }
+
+        internal static Dictionary<(int x, int z), List<CellRect>> StripsByBlock(List<CellRect> strips)
+        {
+            int size = Section.Size;
+            var byBlock = new Dictionary<(int x, int z), List<CellRect>>();
+            foreach (CellRect strip in strips)
+            {
+                (int, int) block = (FloorTo(strip.minX, size), FloorTo(strip.minZ, size));
+                if (!byBlock.TryGetValue(block, out List<CellRect> list)) byBlock[block] = list = new List<CellRect>();
+                list.Add(strip);
+            }
+            return byBlock;
+        }
+
+        internal static List<CellRect> PartsNear(Dictionary<(int x, int z), List<CellRect>> byBlock, CellRect block)
+        {
+            int size = Section.Size;
+            CellRect reach = block.ExpandedBy(1);
+            var parts = new List<CellRect>();
+            for (int dx = -1; dx <= 1; dx++)
+                for (int dz = -1; dz <= 1; dz++)
+                    if (byBlock.TryGetValue((block.minX + dx * size, block.minZ + dz * size), out List<CellRect> near))
+                        foreach (CellRect strip in near)
+                            if (strip.Overlaps(reach)) parts.Add(strip);
+            return parts;
+        }
+
+        private string groundOwner;
+        private Predicate<CellRect> ownGround;
+
+        private bool OwnGround(CellRect strip) => !extensions.Covers(groundOwner, strip);
 
         public void RequestRefresh()
         {
@@ -644,13 +686,13 @@ namespace EndlessHorizon
                 if (seam)
                 {
                     refreshPhase = "refresh terrain unit";
-                    terrain = new HorizonChunk(Surface, rect, false);
+                    terrain = NewChunk(rect, false);
                     terrain.Regenerate();
                     yield return false;
                     refreshPhase = "refresh depth unit";
                     if (EndlessHorizonMod.Settings.drawWaterDepth && (depthChunks.Exists(d => d.Rect == rect) || Field.AnyWaterIn(rect)))
                     {
-                        depth = new HorizonChunk(Surface, rect, true);
+                        depth = NewChunk(rect, true);
                         depth.Regenerate();
                     }
                     yield return false;
@@ -861,34 +903,40 @@ namespace EndlessHorizon
             bool work = workFrame != Time.frameCount;
             workFrame = Time.frameCount;
             bool waterSurface = !ExtensionRegistry.IsReplaced(Vocabulary.WaterSurface);
+            bool waterDepth = !ExtensionRegistry.IsReplaced(Vocabulary.WaterDepth);
+            groundOwner = ExtensionRegistry.ReplacerOf(Vocabulary.TerrainSurface);
+            Predicate<CellRect> ground = groundOwner == null ? null : ownGround ??= OwnGround;
             int drawn = 0, calls = 0;
             for (int i = 0; i < terrainChunks.Count; i++)
             {
                 HorizonChunk c = terrainChunks[i];
                 if (c.HasGeometry && c.Rect.Overlaps(view))
                 {
-                    c.DrawLayer(waterSurface);
+                    calls += c.DrawLayer(waterSurface, ground);
                     drawn++;
-                    calls += c.subMeshes.Count;
                 }
             }
             DrawCost.Lap(DrawCost.Terrain);
-            if (!ExtensionRegistry.IsReplaced(Vocabulary.WaterDepth))
+            if (waterDepth)
             {
                 for (int i = 0; i < depthChunks.Count; i++)
                 {
                     HorizonChunk c = depthChunks[i];
                     if (c.Rect.Overlaps(view))
                     {
-                        c.DrawLayer();
-                        calls += c.subMeshes.Count;
+                        calls += c.DrawLayer(true, ground);
                     }
                 }
             }
             DrawCost.Lap(DrawCost.Depth);
             RunStage(Vocabulary.AfterTerrain, shown);
             DrawCost.Lap(DrawCost.AfterTerrain);
+            int published = groundOwner == null ? 0 : extensions.Publishes(groundOwner);
             if (work) extensions.Advance(Replacing);
+            if (groundOwner != null && extensions.Publishes(groundOwner) != published)
+            {
+                calls += DrawHandedBack(view, waterSurface, waterDepth);
+            }
             DrawCost.Lap(DrawCost.Advance);
             calls += extensions.DrawLayers(view);
             DrawCost.Lap(DrawCost.Layers);
@@ -971,6 +1019,19 @@ namespace EndlessHorizon
             DrawCost.Lap(DrawCost.FogDraw);
             LastDrawnChunks = drawn;
             LastDrawCalls = calls;
+        }
+
+        private int DrawHandedBack(CellRect view, bool waterSurface, bool waterDepth)
+        {
+            string owner = groundOwner;
+            Predicate<CellRect> back = strip => extensions.CoveredBefore(owner, strip) && !extensions.Covers(owner, strip);
+            int calls = 0;
+            foreach (HorizonChunk c in terrainChunks)
+                if (c.HasGeometry && c.Rect.Overlaps(view)) calls += c.DrawLayer(waterSurface, back, unparted: false);
+            if (waterDepth)
+                foreach (HorizonChunk c in depthChunks)
+                    if (c.Rect.Overlaps(view)) calls += c.DrawLayer(true, back, unparted: false);
+            return calls;
         }
 
         public void Dispose()

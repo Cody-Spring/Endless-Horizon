@@ -29,6 +29,10 @@ namespace EndlessHorizon
             internal readonly HashSet<SectionLayer> Reused = new HashSet<SectionLayer>();
             internal readonly List<SectionLayer> Made = new List<SectionLayer>();
             internal double SpentMs, LongestMs;
+#if EH_DEV
+            internal float StartedAt;
+            internal int StartedFrame;
+#endif
 
             internal void Abort()
             {
@@ -47,6 +51,8 @@ namespace EndlessHorizon
             internal List<LayerRegistration> Layers;
             internal List<Strip> Shown = new List<Strip>();
             internal HashSet<Section> Joined = new HashSet<Section>();
+            internal Dictionary<CellRect, List<Strip>> ShownAt, ShownBefore;
+            internal int Publishes;
         }
 
         private sealed class Refresh
@@ -68,6 +74,10 @@ namespace EndlessHorizon
         private List<CellRect> strips;
         private Pass initial;
         private bool live;
+        private int firstSlot;
+#if EH_DEV
+        internal static bool OwnBudgets;
+#endif
 
         internal IReadOnlyList<OwnerWork> Owners => owners;
 
@@ -101,6 +111,7 @@ namespace EndlessHorizon
                 initial = new Pass();
                 foreach (bool more in BuildLayers(owners[i], initial)) yield return more;
                 owners[i].Shown.AddRange(initial.Strips);
+                owners[i].ShownAt = ByRect(owners[i].Shown);
                 initial = null;
                 yield return false;
             }
@@ -192,11 +203,18 @@ namespace EndlessHorizon
                 pass.Made.Add(layer);
                 bool before = EdgeJoin.Regenerating;
                 EdgeJoin.Regenerating = true;
+#if EH_DEV
+                long started = Stopwatch.GetTimestamp();
+#endif
                 try
                 {
                     using (ExtensionScopes.EnterAll(map, registration.Scopes)) layer.Regenerate();
                 }
                 finally { EdgeJoin.Regenerating = before; }
+#if EH_DEV
+                double ms = (Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency;
+                HorizonPerf.Record($"dev {registration.Owner} strip {registration.Type.Name}", ms);
+#endif
                 return true;
             }
         }
@@ -325,8 +343,20 @@ namespace EndlessHorizon
                 ExtensionSections.Free(retired[i].layer);
                 retired.RemoveAt(i);
             }
-            for (int i = 0; i < owners.Count; i++)
+            var budget = Stopwatch.StartNew();
+            int slots = owners.Count + 1, first = firstSlot;
+            firstSlot = (firstSlot + 1) % slots;
+            for (int k = 0; k < slots; k++)
             {
+                int i = (first + k) % slots;
+#if EH_DEV
+                if (OwnBudgets) budget.Restart();
+#endif
+                if (i == owners.Count)
+                {
+                    Redraw(budget);
+                    continue;
+                }
                 OwnerWork work = owners[i];
                 Refresh refresh = refreshes[i];
                 if (paused)
@@ -340,27 +370,31 @@ namespace EndlessHorizon
                     continue;
                 }
                 if (refresh.Ready != null && frame > refresh.ReadyFrame) Publish(work, refresh, frame);
-                if (refresh.Building != null) Step(work, refresh, frame);
+                if (refresh.Building != null) Step(work, refresh, frame, budget);
                 else if (refresh.Dirty && refresh.Ready == null && Time.realtimeSinceStartup >= refresh.Due)
                 {
                     var pass = new Pass { Areas = refresh.Global ? null : new List<CellRect>(refresh.Areas) };
                     pass.Work = RefreshSteps(work, pass).GetEnumerator();
+#if EH_DEV
+                    pass.StartedAt = Time.realtimeSinceStartup;
+                    pass.StartedFrame = frame;
+#endif
                     refresh.Building = pass;
                     refresh.Dirty = refresh.Global = false;
                     refresh.Areas.Clear();
                 }
             }
-            Redraw();
         }
 
-        private void Step(OwnerWork work, Refresh refresh, int frame)
+        private void Step(OwnerWork work, Refresh refresh, int frame, Stopwatch budget)
         {
+            if (budget.Elapsed.TotalMilliseconds >= FrameBudgetMs) return;
             Pass pass = refresh.Building;
-            var budget = Stopwatch.StartNew();
+            long started = Stopwatch.GetTimestamp();
             bool more;
             do more = pass.Work.MoveNext();
             while (more && budget.Elapsed.TotalMilliseconds < FrameBudgetMs);
-            double ms = budget.Elapsed.TotalMilliseconds;
+            double ms = (Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency;
             pass.SpentMs += ms;
             pass.LongestMs = Math.Max(pass.LongestMs, ms);
             if (more) return;
@@ -368,6 +402,10 @@ namespace EndlessHorizon
             pass.Work = null;
             HorizonPerf.Record($"extension {work.Owner} rebuild total", pass.SpentMs);
             HorizonPerf.Record($"extension {work.Owner} rebuild longest frame", pass.LongestMs);
+#if EH_DEV
+            HorizonPerf.Record($"dev {work.Owner} rebuild wall", (Time.realtimeSinceStartup - pass.StartedAt) * 1000.0);
+            HorizonPerf.Record($"dev {work.Owner} rebuild frames (as ms)", frame - pass.StartedFrame + 1);
+#endif
             refresh.Building = null;
             refresh.Ready = pass;
             refresh.ReadyFrame = frame;
@@ -382,6 +420,9 @@ namespace EndlessHorizon
                 if (!pass.Reused.Contains(strip.Layer)) retired.Add((frame, strip.Layer));
             }
             work.Shown = pass.Strips;
+            work.ShownBefore = work.ShownAt;
+            work.ShownAt = ByRect(work.Shown);
+            work.Publishes++;
             CellRect area = domain.Bounds;
             if (pass.Areas != null && pass.Areas.Count > 0)
             {
@@ -438,18 +479,24 @@ namespace EndlessHorizon
                 if (registration.Type.IsInstanceOfType(layer)) redraw.Enqueue((layer, registration));
         }
 
-        private void Redraw()
+        private void Redraw(Stopwatch budget)
         {
-            if (redraw.Count == 0) return;
-            var budget = Stopwatch.StartNew();
+            if (redraw.Count == 0 || budget.Elapsed.TotalMilliseconds >= FrameBudgetMs) return;
+            long started = Stopwatch.GetTimestamp();
             do
             {
                 (SectionLayer layer, LayerRegistration registration) = redraw.Dequeue();
+#if EH_DEV
+                long one = Stopwatch.GetTimestamp();
+#endif
                 try { layer.Regenerate(); }
                 catch (Exception ex) { ExtensionRegistry.Fail(registration, ex); }
+#if EH_DEV
+                HorizonPerf.Record($"dev {registration.Owner} edge section {registration.Type.Name}", (Stopwatch.GetTimestamp() - one) * 1000.0 / Stopwatch.Frequency);
+#endif
             }
             while (redraw.Count > 0 && budget.Elapsed.TotalMilliseconds < FrameBudgetMs);
-            HorizonPerf.Record("extension edge sections (per frame)", budget.Elapsed.TotalMilliseconds);
+            HorizonPerf.Record("extension edge sections (per frame)", (Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency);
         }
 
         private void ReleaseSections()
@@ -510,6 +557,41 @@ namespace EndlessHorizon
             return calls;
         }
 
+        private OwnerWork asked;
+
+        private OwnerWork WorkOf(string owner)
+        {
+            if (owner == null) return null;
+            if (asked?.Owner == owner) return asked;
+            return asked = owners.Find(o => o.Owner == owner);
+        }
+
+        internal bool Covers(string owner, CellRect strip) => Holds(WorkOf(owner)?.ShownAt, strip);
+
+        internal bool CoveredBefore(string owner, CellRect strip) => Holds(WorkOf(owner)?.ShownBefore, strip);
+
+        internal int Publishes(string owner) => WorkOf(owner)?.Publishes ?? 0;
+
+        private static bool Holds(Dictionary<CellRect, List<Strip>> at, CellRect strip)
+        {
+            if (at == null || !at.TryGetValue(strip, out List<Strip> made)) return false;
+            for (int i = 0; i < made.Count; i++)
+                if (ExtensionRegistry.Presents(made[i].Registration)) return true;
+            return false;
+        }
+
+        internal static Dictionary<CellRect, List<Strip>> ByRect(List<Strip> shown)
+        {
+            if (!ExtensionRegistry.Taken(Vocabulary.TerrainSurface)) return null;
+            var at = new Dictionary<CellRect, List<Strip>>();
+            foreach (Strip strip in shown)
+            {
+                if (!at.TryGetValue(strip.Rect, out List<Strip> list)) at[strip.Rect] = list = new List<Strip>(1);
+                list.Add(strip);
+            }
+            return at;
+        }
+
         internal string Busy()
         {
             if (redraw.Count > 0) return "extension edge sections";
@@ -540,6 +622,7 @@ namespace EndlessHorizon
                 refresh.Ready = null;
                 foreach (Strip strip in owners[i].Shown) free.Add(strip.Layer);
                 owners[i].Shown.Clear();
+                owners[i].ShownAt = owners[i].ShownBefore = null;
             }
             foreach ((int _, SectionLayer layer) in retired) free.Add(layer);
             retired.Clear();
