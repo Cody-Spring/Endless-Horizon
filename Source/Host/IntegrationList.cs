@@ -50,6 +50,7 @@ namespace EndlessHorizon
             Add("Weather Reimagined", "weatherreimagined", null, "LivingWeather.Freiflaeche", Compat_WeatherReimagined.Enable);
             Add("Realistic Rain", "realisticrain", null, "RealisticRain.ReflectionCapture", () => Compat_RealisticRain.Enable(harmony), () => Compat_RealisticRainOutside.Detail);
             Add("Scattered Stones", "scatteredstones", null, "ScatteredStones.Rocks", Compat_ScatteredStones.Enable);
+            Add("Smooth Terrain", "smoothterrain", null, "ChaoticEnrico.SmoothTerrain.ShaderTerrain", () => Compat_SmoothTerrain.Enable(harmony));
         }
 
         private static void Add(string name, string owner, string packageId, string typeName, Func<string> enable, Func<string> detail = null)
