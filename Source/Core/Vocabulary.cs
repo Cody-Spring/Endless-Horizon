@@ -55,7 +55,7 @@ namespace EndlessHorizon
 
         internal static readonly string[] Scopes = { "waves.shore", "livingwaters.water" };
 
-        internal static readonly string[] BuiltInOwners = { "waves", "livingwaters", "quietwonders", "weatherreimagined", "realisticrain", "smoothterrain" };
+        internal static readonly string[] BuiltInOwners = { "waves", "livingwaters", "quietwonders", "weatherreimagined", "realisticrain", "scatteredstones", "smoothterrain" };
 
         internal static readonly string[] Namespaces = { "terrain", "space", "surface", "weather", "light", "fog", "water", "river" };
 
@@ -63,7 +63,7 @@ namespace EndlessHorizon
 
         internal static readonly string[] Replacements =
         {
-            "waves", "livingwaters", "quietwonders", "weatherreimagined", "realisticrain", "smoothterrain", WaterSurface, WaterDepth,
+            "waves", "livingwaters", "quietwonders", "weatherreimagined", "realisticrain", "scatteredstones", "smoothterrain", WaterSurface, WaterDepth,
         };
 
         internal const string Before = "before", AfterTerrain = "afterTerrain", BeforeLighting = "beforeLighting", BeforeFog = "beforeFog", After = "after";

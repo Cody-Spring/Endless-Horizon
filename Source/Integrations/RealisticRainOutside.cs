@@ -617,7 +617,7 @@ namespace EndlessHorizon
                     st.Bound = bound;
                 }
                 if (HorizonInfo.Revision(map, "surface.snow") != g.SnowRevision) st.Dirty = true;
-                if (st.Dirty) Refresh(map, st);
+                if (st.Dirty && Seen(g, view)) Refresh(map, st);
             }
             catch (Exception ex)
             {
@@ -627,6 +627,15 @@ namespace EndlessHorizon
                 HorizonInfo.Report(Owner, "outside", Detail);
                 Log.Error(IntegrationLog.Prefix + "Realistic Rain outside failed and is off for this map. " + ex);
             }
+        }
+
+        internal static bool Seen(RainGrid g, CellRect view)
+        {
+            if (view.Width <= 0 || view.Height <= 0) return true;
+            CellRect r = view.ExpandedBy(2);
+            foreach (CellRect strip in g.Strips)
+                if (strip.Overlaps(r)) return true;
+            return false;
         }
 
         private static MapComponent ComponentOf(Map map)
