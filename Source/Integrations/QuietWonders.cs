@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Threading;
 using System.Runtime.CompilerServices;
 using EndlessHorizon.Api;
 using HarmonyLib;
@@ -360,21 +361,66 @@ namespace EndlessHorizon
 
         [ThreadStatic] private static Ctx ctx;
         [ThreadStatic] private static int depth;
+        private static int open;
+
+        private static Ctx Current => open == 0 ? null : ctx;
         [ThreadStatic] private static int[] scanStamp;
 
         private static bool Enter(Map map)
         {
             depth++;
             if (depth > 1) return ctx != null && ctx.Map == map;
-            ctx = null;
-            if (map == null || (int)dropField.GetValue(null) != 0 || !HorizonInfo.IsActive(map) || !HorizonInfo.IsBuilt(map)) return false;
-            if (HorizonExtensions.StateOf(Owner) != "active") return false;
+            ctx = Decide(map);
+            if (ctx == null) return false;
+            Interlocked.Increment(ref open);
+            return true;
+        }
+
+        internal const int ViewMargin = 8;
+
+        private static Map decidedMap;
+        private static int decidedFrame = -1;
+        private static Ctx decided;
+        private static CellRect plain;
+        private static bool hasPlain;
+
+        private static Ctx Decide(Map map)
+        {
+            int frame = Time.frameCount;
+            if (map == decidedMap && frame == decidedFrame) return decided;
+            decidedMap = map;
+            decidedFrame = frame;
+            decided = null;
+            hasPlain = false;
+            if (map == null || (int)dropField.GetValue(null) != 0 || !HorizonInfo.IsActive(map) || !HorizonInfo.IsBuilt(map)) return null;
+            if (HorizonExtensions.StateOf(Owner) != "active") return null;
+            FieldShape shape = FieldShape.Of(map);
+            CellRect view = HorizonView.ViewOf(map);
+            if (!Shows(map, shape, view))
+            {
+                if (view.Width > 0 && view.Height > 0)
+                {
+                    plain = view.ExpandedBy(ViewMargin);
+                    hasPlain = true;
+                }
+                return null;
+            }
             int ring = HorizonInfo.RingWidth(map), fogStart = HorizonInfo.FogStart(map);
             int l = Mathf.Clamp(fogStart + (ring - fogStart) / 2, 0, ring);
-            if (l <= 0) return false;
-            FieldShape shape = FieldShape.Of(map);
-            ctx = new Ctx { Map = map, W = shape.W, H = shape.H, L = l };
-            return true;
+            if (l <= 0) return null;
+            decided = new Ctx { Map = map, W = shape.W, H = shape.H, L = l };
+            return decided;
+        }
+
+        internal static bool Shows(Map map, FieldShape shape, CellRect view)
+        {
+            if (view.Width <= 0 || view.Height <= 0) return false;
+            CellRect r = view.ExpandedBy(ViewMargin);
+            if (r.minX < 0 || r.minZ < 0 || r.maxX >= shape.W || r.maxZ >= shape.H) return true;
+            if (!HorizonSpace.IsPlayable(map, view.CenterCell)) return true;
+            foreach (IntVec3 c in HorizonSpace.BoundaryCells(map))
+                if (r.Contains(c)) return true;
+            return false;
         }
 
         public static void EnterPrefix(Map __0) => Enter(__0);
@@ -392,6 +438,7 @@ namespace EndlessHorizon
             if (--depth <= 0)
             {
                 depth = 0;
+                if (ctx != null) Interlocked.Decrement(ref open);
                 ctx = null;
             }
             return __exception;
@@ -472,7 +519,7 @@ namespace EndlessHorizon
 
         public static void ScanPrefix(Map __0)
         {
-            Ctx k = ctx;
+            Ctx k = Current;
             if (k == null || k.Map != __0 || k.Scan != null) return;
             int[] stamp = scanStamp ??= new int[MemoChannels.Length];
             for (int i = 0; i < stamp.Length; i++) stamp[i] = HorizonInfo.Revision(__0, MemoChannels[i]);
@@ -482,7 +529,7 @@ namespace EndlessHorizon
 
         public static Exception ScanFinalizer(Exception __exception)
         {
-            Ctx k = ctx;
+            Ctx k = Current;
             if (k != null) k.Scan = null;
             return __exception;
         }
@@ -517,7 +564,7 @@ namespace EndlessHorizon
 
         private static bool Off(IntVec3 c, Map map, out Ctx k)
         {
-            k = ctx;
+            k = Current;
             return k != null && map == k.Map && Outside(k, c);
         }
 
@@ -554,8 +601,12 @@ namespace EndlessHorizon
 
         public static bool W_InBounds(IntVec3 c, Map map)
         {
-            Ctx k = ctx;
-            if (k == null || map != k.Map) return HorizonSpace.IsPlayable(map, c);
+            Ctx k = Current;
+            if (k == null || map != k.Map)
+            {
+                if (hasPlain && map == decidedMap && plain.Contains(c) && decidedFrame == Time.frameCount) return true;
+                return HorizonSpace.IsPlayable(map, c);
+            }
             Memo memo = k.Scan;
             int slot = memo == null ? -1 : memo.Slot(c.x, c.z);
             if (slot >= 0)
@@ -583,7 +634,7 @@ namespace EndlessHorizon
 
         public static TerrainDef W_GetTerrain(IntVec3 c, Map map)
         {
-            Ctx k = ctx;
+            Ctx k = Current;
             if (k == null || map != k.Map) return c.GetTerrain(map);
             Memo memo = k.Scan;
             int slot = memo == null ? -1 : memo.Slot(c.x, c.z);
@@ -604,14 +655,14 @@ namespace EndlessHorizon
 
         public static TerrainDef W_BaseTerrainAt(TerrainGrid grid, IntVec3 c)
         {
-            Ctx k = ctx;
+            Ctx k = Current;
             if (k != null && grid == k.Map.terrainGrid && Outside(k, c)) return TerrainOut(k, c);
             return grid.BaseTerrainAt(c);
         }
 
         public static float W_GroundGlowAt(GlowGrid grid, IntVec3 c, bool ignoreCavePlants, bool ignoreSky)
         {
-            Ctx k = ctx;
+            Ctx k = Current;
             if (k != null && grid == k.Map.glowGrid && Outside(k, c))
             {
                 return ignoreSky ? 0f : k.Map.skyManager.CurSkyGlow;
@@ -621,7 +672,7 @@ namespace EndlessHorizon
 
         public static Vector3 W_GetWaterMovement(WaterInfo info, Vector3 at)
         {
-            Ctx k = ctx;
+            Ctx k = Current;
             IntVec3 c = at.ToIntVec3();
             if (k != null && info == k.Map.waterInfo && Outside(k, c)) return FlowOut(k, c);
             return info.GetWaterMovement(at);
@@ -629,7 +680,7 @@ namespace EndlessHorizon
 
         public static CellRect W_Clip(ref CellRect rect, Map map)
         {
-            Ctx k = ctx;
+            Ctx k = Current;
             if (k != null && map == k.Map) return Zone(k, rect);
             FieldShape shape = FieldShape.Of(map);
             rect.minX = Math.Max(rect.minX, 0);
@@ -643,7 +694,7 @@ namespace EndlessHorizon
 
         public static float W_SnowDepth(SnowGrid grid, IntVec3 c)
         {
-            Ctx k = ctx;
+            Ctx k = Current;
             if (k != null && grid == k.Map.snowGrid && Outside(k, c)) return SnowOut(HorizonWorld.Value(k.Map, "surface.snow", c));
             return grid.GetDepth(c);
         }
