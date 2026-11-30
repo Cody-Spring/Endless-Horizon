@@ -13,6 +13,10 @@ namespace EndlessHorizon
         internal static bool IsShown(Thing t)
         {
             ThingDef def = t.def;
+            if (Compat_ScatteredStones.IsRubble(def))
+            {
+                return !failedDefs.Contains(def) && Compat_ScatteredStones.Active;
+            }
             bool meshDrawn = def.drawerType == DrawerType.MapMeshOnly || def.drawerType == DrawerType.MapMeshAndRealTime;
             if (!meshDrawn && !(def.category == ThingCategory.Plant && def.drawerType != DrawerType.None))
             {

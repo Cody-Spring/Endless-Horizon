@@ -70,6 +70,7 @@ Your results may vary depending on your hardware and mod setup, but if you need 
 - **RimWorld: Waves** — Extends Waves' ocean rendering beyond the map border, allowing waves to continue seamlessly across the edge.
 - **RimWorld: Living Waters** — Extends rivers, lakes, marshes, cave pools, and springs beyond the map border using Living Waters' visuals.
 - **Quiet Wonders** — Extends cloud shadows, fog banks, rain splashes and ripples, snowflakes, water mist, glow tides, moon paths, marsh wisps, and river flotsam beyond the map border.
+- **Scattered Stones** — Chunks beyond the map keep their scattered look and rubble, and outside cliffs get the same rubble along their edges.
 - **Combat Extended** — Sire! Some bastard just shouted "CE compatible?" again!
 
   He's been dealt with. One, plasteel, arrow.
