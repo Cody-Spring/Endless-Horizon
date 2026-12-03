@@ -163,7 +163,11 @@ namespace EndlessHorizon
                 bool overMountains = __3 && hideUnderMountains != null && !hideUnderMountains();
                 Mesh mesh = overMountains ? meshes?.All : meshes?.Open;
                 if (mesh == null || !HorizonInfo.IsActive(__0) || HorizonExtensions.StateOf(Owner) != "active") return;
-                Graphics.DrawMesh(mesh, __1, __2, Layer < 0 ? 0 : Layer);
+                // On a stacked map the ring sits around the level in view, or is not shown underground.
+                if (!Compat_AsAboveSoBelow.TryView(__0, out var band)) return;
+                int dz = band.Dz;
+                Matrix4x4 at = dz == 0 ? __1 : Matrix4x4.Translate(new Vector3(0f, 0f, dz)) * __1;
+                Graphics.DrawMesh(mesh, at, __2, Layer < 0 ? 0 : Layer);
             }
             catch (Exception ex)
             {

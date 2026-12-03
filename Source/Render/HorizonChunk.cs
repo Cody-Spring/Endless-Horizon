@@ -23,7 +23,9 @@ namespace EndlessHorizon
         public int VertexCount;
         public bool HasGeometry;
 
-        public HorizonChunk(HorizonSurface surface, CellRect rect, bool depthPass, IReadOnlyList<CellRect> parts = null)
+        private readonly SkyCells sky;
+
+        public HorizonChunk(HorizonSurface surface, CellRect rect, bool depthPass, IReadOnlyList<CellRect> parts = null, SkyCells sky = null)
         {
             map = surface.Map;
             Rect = rect;
@@ -31,7 +33,11 @@ namespace EndlessHorizon
             domain = surface.Domain;
             this.depthPass = depthPass;
             this.parts = parts;
+            this.sky = sky;
         }
+
+        // This chunk as seen from a level above the surface of a stacked map (see SkyLevels); not yet regenerated.
+        internal HorizonChunk ForLevel(SkyCells cells) => new HorizonChunk(surface, Rect, depthPass, parts, cells);
 
         private Map Map => map;
 
@@ -78,7 +84,7 @@ namespace EndlessHorizon
                 {
                     continue;
                 }
-                Graphics.DrawMesh(sm.mesh, Matrix4x4.identity, sm.material, sm.renderLayer);
+                Graphics.DrawMesh(sm.mesh, DrawShift.Matrix, sm.material, sm.renderLayer);
                 drawn++;
             }
             return drawn;
@@ -114,6 +120,7 @@ namespace EndlessHorizon
                 }
                 return ct;
             }
+            if (sky?.Showing(c.x, c.z) is SkyCells shown) return new CellTerrain(shown.TerrainAt(c.x, c.z), false, 0f, 0f, null);
             return new CellTerrain(surface.Top(c), surface.Polluted(c), 0f, 0f, null);
         }
 
@@ -141,6 +148,7 @@ namespace EndlessHorizon
             }
             Map m = Map;
             var nearPart = new int[8];
+            var outside = new bool[8];
             foreach (IntVec3 c in Rect)
             {
                 if (!domain.OnEdge(c))
@@ -153,7 +161,6 @@ namespace EndlessHorizon
                     continue;
                 }
                 blends.Clear();
-                var outside = new bool[8];
                 for (int i = 0; i < 8; i++)
                 {
                     IntVec3 nc = c + GenAdj.AdjacentCellsAroundBottom[i];

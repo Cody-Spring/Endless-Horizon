@@ -26,6 +26,7 @@ namespace EndlessHorizon
                     }
                 }
                 foreach (int i in domain.Edge) Mark(i % domain.W, i / domain.W);
+                Compat_AsAboveSoBelow.RedrawLevelEdges(map);
             }
             catch (Exception ex)
             {

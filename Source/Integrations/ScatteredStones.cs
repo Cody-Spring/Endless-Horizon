@@ -18,19 +18,22 @@ namespace EndlessHorizon
         {
             internal readonly CellRect Rect;
             internal readonly List<LayerSubMesh> Meshes;
+            private readonly ShrinkSpans shrink;
 
-            internal Square(CellRect rect, List<LayerSubMesh> meshes)
+            internal Square(CellRect rect, List<LayerSubMesh> meshes, ShrinkSpans shrink = null)
             {
                 Rect = rect;
                 Meshes = meshes;
+                this.shrink = shrink;
             }
 
             internal void Draw()
             {
+                shrink?.Apply(DrawShift.Shrink);
                 for (int i = 0; i < Meshes.Count; i++)
                 {
                     LayerSubMesh sm = Meshes[i];
-                    if (sm.finalized && !sm.disabled) Graphics.DrawMesh(sm.mesh, Matrix4x4.identity, sm.material, sm.renderLayer);
+                    if (sm.finalized && !sm.disabled) Graphics.DrawMesh(sm.mesh, DrawShift.Matrix, sm.material, sm.renderLayer);
                 }
             }
 
@@ -240,18 +243,24 @@ namespace EndlessHorizon
             int variants = picture is Graphic_Random random && random.SubGraphicsCount > 0 ? random.SubGraphicsCount : 1;
             var looks = new Dictionary<(ThingDef, int), ScatteredStonesRules.Look>();
             float altitude = rubble.Altitude;
+            // On a stacked map the rubble is ground seen from the level in view, and shrinks with the rest of it.
+            bool shrinks = Compat_AsAboveSoBelow.Banded(map);
+            var counts = new List<int>();
             foreach ((int, int) key in order)
             {
                 SectionLayer layer = printing.Layer = Scratch(map);
                 CellRect covered = CellRect.Empty;
+                ShrinkSpans shrink = shrinks ? new ShrinkSpans() : null;
                 foreach (ScatteredStonesRules.Spot spot in bySquare[key])
                 {
                     int variant = ScatteredStonesRules.Variant(spot.X, spot.Z, rubble.shortHash, variants);
                     if (!looks.TryGetValue((spot.Rock, variant), out ScatteredStonesRules.Look look))
                         looks[(spot.Rock, variant)] = look = LookOf(rubble, spot.Rock, variant);
+                    if (shrink != null) ShrinkSpans.Before(layer.subMeshes, counts);
                     ScatteredStonesRules.Print(layer, spot, rubble.size, altitude, look);
-                    covered = ScatteredStonesRules.Union(covered,
-                        ScatteredStonesRules.Covered(ScatteredStonesRules.Center(spot, rubble.size, altitude, look), look.Size, look.Angle));
+                    Vector3 centre = ScatteredStonesRules.Center(spot, rubble.size, altitude, look);
+                    shrink?.Record(layer.subMeshes, counts, centre.x, centre.z);
+                    covered = ScatteredStonesRules.Union(covered, ScatteredStonesRules.Covered(centre, look.Size, look.Angle));
                 }
                 var meshes = new List<LayerSubMesh>();
                 foreach (LayerSubMesh sm in layer.subMeshes)
@@ -264,7 +273,8 @@ namespace EndlessHorizon
                 layer.subMeshes.RemoveAll(sm => meshes.Contains(sm));
                 Free(layer.subMeshes);
                 printing.Layer = null;
-                made.Add(new ScatteredStonesRubble.Square(covered, meshes));
+                shrink?.Keep(meshes);
+                made.Add(new ScatteredStonesRubble.Square(covered, meshes, shrink == null || shrink.Empty ? null : shrink));
                 yield return false;
             }
         }

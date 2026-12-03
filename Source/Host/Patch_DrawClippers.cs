@@ -22,18 +22,24 @@ namespace EndlessHorizon
                 HorizonState state = HorizonRegistry.Get(map);
                 HorizonProbe.OnFrame(map, state);
                 DrawCost.Lap(DrawCost.Get);
+                if (!Compat_AsAboveSoBelow.TryView(map, out var band))
+                {
+                    DrawCost.End();
+                    return true;
+                }
                 if (HorizonDebug.HideRing)
                 {
                     PerfMeter.Frame(0);
                     return true;
                 }
                 PerfMeter.Watch.Restart();
-                state.Draw(Find.CameraDriver.CurrentViewRect);
+                state.Draw(Find.CameraDriver.CurrentViewRect, band);
                 PerfMeter.Watch.Stop();
                 PerfMeter.Frame(PerfMeter.Watch.Elapsed.TotalMilliseconds);
                 if (!(EndlessHorizonMod.Settings.fog && !HorizonDebug.HideFog))
                 {
-                    ShiftedClippers.Draw(map, state.Domain);
+                    if (band.Banded) ShiftedClippers.DrawAround(map, band.Rect, state.Domain.R);
+                    else ShiftedClippers.Draw(map, state.Domain);
                 }
                 DrawCost.End();
                 return false;
@@ -53,12 +59,12 @@ namespace EndlessHorizon
 
         internal static bool DrawExternally(Map map, CellRect view)
         {
-            if (!HorizonActivity.Shows(map)) return false;
+            if (!HorizonActivity.Shows(map) || !Compat_AsAboveSoBelow.TryView(map, out var band)) return false;
             try
             {
                 HorizonState state = HorizonRegistry.Get(map);
                 HorizonProbe.OnFrame(map, state);
-                state.Draw(view);
+                state.Draw(view, band);
                 return true;
             }
             catch (Exception ex)

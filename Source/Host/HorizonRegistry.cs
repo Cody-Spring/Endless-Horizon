@@ -21,6 +21,7 @@ namespace EndlessHorizon
 
         public static HorizonState Get(Map map)
         {
+            Compat_AsAboveSoBelow.EnsureRegion(map);
             if (!states.TryGetValue(map, out HorizonState state) || state.Generation != generation)
             {
                 state?.Dispose();

@@ -62,6 +62,12 @@ namespace EndlessHorizon
             {
                 return;
             }
+            // Cells the map has but does not play (another level of a stacked map, or outside an irregular map) are
+            // drawn over by the ring, so changes there do not touch it.
+            if (loc.InBounds(map) && !state.Domain.Inside(loc))
+            {
+                return;
+            }
             if ((dirtyFlags & (ulong)MapMeshFlagDefOf.Terrain) != 0 && !FloodLaid(map, state.Domain, loc))
             {
                 state.Surface?.WaterChanged();

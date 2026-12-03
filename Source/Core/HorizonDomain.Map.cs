@@ -117,6 +117,16 @@ namespace EndlessHorizon
 
         internal bool Interior(CellRect rect) => Interior(rect.minX, rect.minZ, rect.maxX, rect.maxZ);
 
+        // False when a limited draw area leaves nothing of `rect` to draw.
+        internal bool DrawsIn(CellRect rect)
+        {
+            if (!Limited) return true;
+            if (OutsideAreaBounds(rect.minX, rect.minZ, rect.maxX, rect.maxZ)) return false;
+            foreach (IntVec3 c in rect)
+                if (InArea(c.x + 0.5f, c.z + 0.5f)) return true;
+            return false;
+        }
+
         internal bool AnyInBand(CellRect rect, int cells) => AnyInBand(rect.minX, rect.minZ, rect.maxX, rect.maxZ, cells);
 
         internal List<CellRect> StripRects(int size)

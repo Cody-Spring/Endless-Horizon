@@ -338,7 +338,7 @@ namespace EndlessHorizon
         {
             Material m = Gpu ? gpuMat : mat;
             m.color = CurrentColor;
-            Graphics.DrawMesh(mesh, Matrix4x4.identity, m, 0);
+            Graphics.DrawMesh(mesh, DrawShift.Matrix, m, 0);
         }
 
         private void UploadMask()

@@ -69,12 +69,15 @@ namespace EndlessHorizon
         {
             if (activeSource == null || parent != activeSource)
             {
-                if (parent != null && parent.Spawned && parent.def.mineable && !HorizonActivity.Playable(parent.Map, c))
+                if (parent != null && parent.Spawned && parent.def.mineable)
                 {
-                    HorizonSurface surface = EdgeRock.SurfaceFor(parent.Map);
+                    Map map = parent.Map;
+                    IntVec3 at = c;
+                    bool ring = Compat_AsAboveSoBelow.Banded(map) ? Compat_AsAboveSoBelow.ToRing(map, parent.Position, ref at) : !HorizonActivity.Playable(map, c);
+                    HorizonSurface surface = ring ? EdgeRock.SurfaceFor(map) : null;
                     if (surface != null)
                     {
-                        result = surface.IsRock(c.x, c.z);
+                        result = surface.IsRock(at.x, at.z);
                         return false;
                     }
                 }

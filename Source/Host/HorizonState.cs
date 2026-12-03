@@ -105,6 +105,10 @@ namespace EndlessHorizon
         private readonly List<CellRect> dynRects = new List<CellRect>();
         private readonly Dictionary<(int x, int z), int> chunkByCorner = new Dictionary<(int, int), int>();
         private readonly List<HorizonThingsChunk> dynThings = new List<HorizonThingsChunk>();
+        // Stacked maps: the ring as seen from levels above the surface, and the level in view (0 is the surface).
+        private SkyLevels skyLevels;
+        private int viewLevel;
+        private const double SkyBudgetMs = 3.0;
         private readonly List<Mesh> dynSnow = new List<Mesh>();
         private readonly Queue<int> refreshQueue = new Queue<int>();
         private readonly Queue<int> snowQueue = new Queue<int>();
@@ -331,7 +335,7 @@ namespace EndlessHorizon
                 for (int z = minZ; z < maxZ; z += size)
                 {
                     var rect = new CellRect(x, z, size, size);
-                    if (Domain.Interior(rect))
+                    if (Domain.Interior(rect) || !Domain.DrawsIn(rect))
                     {
                         continue;
                     }
@@ -388,6 +392,14 @@ namespace EndlessHorizon
             yield return false;
             buildPhase = "extension layer";
             foreach (bool step in extensions.BuildLayersFirst()) yield return step;
+            // Stacked maps: the levels above the surface are made with the ring, not when first looked at.
+            int skyCount = Compat_AsAboveSoBelow.SkyLevelCount(map);
+            if (skyCount > 0 && Compat_AsAboveSoBelow.SurfaceBox(map, Domain.R, out CellRect skyBox))
+            {
+                buildPhase = "sky levels";
+                skyLevels = new SkyLevels(Surface, Rocks, Tint, skyBox);
+                foreach (bool step in skyLevels.PrepareSteps(skyCount, dynRects, terrainChunks)) yield return step;
+            }
             BuildMs = sw.ElapsedMilliseconds;
             Built = true;
             HorizonProbe.OnBuilt(this);
@@ -725,6 +737,7 @@ namespace EndlessHorizon
                         }
                         else depthChunks.Add(depth);
                     }
+                    skyLevels?.Forget(rect);
                     HorizonThingsChunk oldThings = dynThings[i];
                     dynThings[i] = things;
                     if (oldThings != null) Bury(oldThings.Dispose);
@@ -839,12 +852,17 @@ namespace EndlessHorizon
             });
         }
 
-        public void Draw(CellRect shown)
+        public void Draw(CellRect shown, Compat_AsAboveSoBelow.BandView band)
         {
             EnsureBuilt();
+            viewLevel = band.Banded ? band.Levels : 0;
+            shown = band.RingView(shown);
             ExtensionMaps.SetView(map, shown);
             Map drawing = ExtensionMaps.DrawingMap;
             ExtensionMaps.DrawingMap = map;
+            int shiftBefore = DrawShift.Dz;
+            float shrinkBefore = DrawShift.Shrink;
+            DrawShift.Set(band.Dz, Compat_AsAboveSoBelow.ThingScale(band.Levels));
             beforeRan.Clear();
             try
             {
@@ -855,7 +873,11 @@ namespace EndlessHorizon
             finally
             {
                 try { RunStage(Vocabulary.After, shown); }
-                finally { ExtensionMaps.DrawingMap = drawing; }
+                finally
+                {
+                    ExtensionMaps.DrawingMap = drawing;
+                    DrawShift.Set(shiftBefore, shrinkBefore);
+                }
                 DrawCost.Lap(DrawCost.After);
             }
         }
@@ -905,12 +927,20 @@ namespace EndlessHorizon
             bool waterSurface = !ExtensionRegistry.IsReplaced(Vocabulary.WaterSurface);
             bool waterDepth = !ExtensionRegistry.IsReplaced(Vocabulary.WaterDepth);
             groundOwner = ExtensionRegistry.ReplacerOf(Vocabulary.TerrainSurface);
-            Predicate<CellRect> ground = groundOwner == null ? null : ownGround ??= OwnGround;
+            SkyLevels.LevelView level = SkyView(view);
+            Predicate<CellRect> skyStrip = level == null || level.Built.Count == 0 ? null : level.Overlaps;
+            // Ground strips under a level's own chunks are drawn by those chunks, not by the mod that took the ground.
+            Predicate<CellRect> ground = groundOwner == null ? null
+                : skyStrip == null ? ownGround ??= OwnGround
+                : part => OwnGround(part) || skyStrip(part);
             int drawn = 0, calls = 0;
             for (int i = 0; i < terrainChunks.Count; i++)
             {
                 HorizonChunk c = terrainChunks[i];
-                if (c.HasGeometry && c.Rect.Overlaps(view))
+                if (!c.Rect.Overlaps(view)) continue;
+                SkyChunk lifted = level != null && i < dynRects.Count ? level.At(dynRects[i]) : null;
+                if (lifted != null) c = lifted.Terrain;
+                if (c.HasGeometry)
                 {
                     calls += c.DrawLayer(waterSurface, ground);
                     drawn++;
@@ -938,7 +968,7 @@ namespace EndlessHorizon
                 calls += DrawHandedBack(view, waterSurface, waterDepth);
             }
             DrawCost.Lap(DrawCost.Advance);
-            calls += extensions.DrawLayers(view);
+            calls += extensions.DrawLayers(view, groundOwner, skyStrip);
             DrawCost.Lap(DrawCost.Layers);
             if (work)
             {
@@ -972,12 +1002,14 @@ namespace EndlessHorizon
                 }
                 if (dynSnow[i] != null)
                 {
-                    Graphics.DrawMesh(dynSnow[i], Matrix4x4.identity, MatBases.Snow, 0);
+                    Graphics.DrawMesh(dynSnow[i], DrawShift.Matrix, MatBases.Snow, 0);
                     calls++;
                 }
-                if (dynThings[i] != null)
+                SkyChunk lifted = level?.At(dynRects[i]);
+                HorizonThingsChunk things = lifted != null ? lifted.Things : dynThings[i];
+                if (things != null)
                 {
-                    calls += dynThings[i].Draw();
+                    calls += things.Draw();
                 }
             }
             DrawCost.Lap(DrawCost.Things);
@@ -998,7 +1030,10 @@ namespace EndlessHorizon
                 {
                     if (lightChunks[i].rect.Overlaps(view))
                     {
-                        Graphics.DrawMesh(lightChunks[i].mesh, Matrix4x4.identity, MatBases.LightOverlay, 0);
+                        SkyChunk lifted = level?.At(lightChunks[i].rect);
+                        Mesh light = lifted != null ? lifted.Light : lightChunks[i].mesh;
+                        if (light == null) continue;
+                        Graphics.DrawMesh(light, DrawShift.Matrix, MatBases.LightOverlay, 0);
                         calls++;
                     }
                 }
@@ -1019,6 +1054,18 @@ namespace EndlessHorizon
             DrawCost.Lap(DrawCost.FogDraw);
             LastDrawnChunks = drawn;
             LastDrawCalls = calls;
+        }
+
+        // The ring as seen from the level in view, when that is a level above the surface of a stacked map.
+        private SkyLevels.LevelView SkyView(CellRect view)
+        {
+            if (viewLevel <= 0 || !Built || Surface == null) return null;
+            if (skyLevels == null)
+            {
+                if (!Compat_AsAboveSoBelow.SurfaceBox(map, Domain.R, out CellRect box)) return null;
+                skyLevels = new SkyLevels(Surface, Rocks, Tint, box);
+            }
+            return skyLevels.View(viewLevel, dynRects, terrainChunks, view, SkyBudgetMs);
         }
 
         private int DrawHandedBack(CellRect view, bool waterSurface, bool waterDepth)
@@ -1108,6 +1155,8 @@ namespace EndlessHorizon
             refreshQueue.Clear();
             snowQueue.Clear();
             lighting?.Dispose();
+            skyLevels?.Dispose();
+            skyLevels = null;
             foreach ((CellRect _, Mesh mesh) in lightChunks)
             {
                 UnityEngine.Object.Destroy(mesh);

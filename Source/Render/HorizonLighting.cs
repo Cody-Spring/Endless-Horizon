@@ -16,7 +16,7 @@ namespace EndlessHorizon
 
         public void Draw()
         {
-            Graphics.DrawMesh(mesh, Matrix4x4.identity, MatBases.LightOverlay, 0);
+            Graphics.DrawMesh(mesh, DrawShift.Matrix, MatBases.LightOverlay, 0);
         }
 
         public void Dispose() => Object.Destroy(mesh);

@@ -519,14 +519,17 @@ namespace EndlessHorizon
             }
         }
 
-        internal int DrawLayers(CellRect view)
+        // `skip`: strips of `skipOwner` that EH draws itself this frame (ground under a level above the surface).
+        internal int DrawLayers(CellRect view, string skipOwner = null, Predicate<CellRect> skip = null)
         {
             int calls = 0;
             foreach (OwnerWork work in owners)
             {
+                bool skipping = skip != null && work.Owner == skipOwner;
                 foreach (Strip strip in work.Shown)
                 {
                     if (!strip.Rect.Overlaps(view) || !ExtensionRegistry.Presents(strip.Registration)) continue;
+                    if (skipping && skip(strip.Rect)) continue;
                     try { calls += DrawStrip(strip); }
                     catch (Exception ex) { ExtensionRegistry.Fail(strip.Registration, ex); }
                 }
@@ -550,7 +553,7 @@ namespace EndlessHorizon
                 LayerSubMesh sm = subs[i];
                 if (sm.finalized && !sm.disabled && sm.mesh != null && sm.mesh.vertexCount > 0)
                 {
-                    Graphics.DrawMesh(sm.mesh, Matrix4x4.identity, sm.material, sm.renderLayer);
+                    Graphics.DrawMesh(sm.mesh, DrawShift.Matrix, sm.material, sm.renderLayer);
                     calls++;
                 }
             }

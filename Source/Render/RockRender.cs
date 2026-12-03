@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using UnityEngine;
 using Verse;
@@ -6,6 +7,7 @@ namespace EndlessHorizon
 {
     internal sealed class RockRender
     {
+        private readonly Func<int, int, bool> isSurfaceRock;
         private readonly HorizonSurface surface;
         private readonly Map map;
         private readonly HorizonDomain domain;
@@ -15,6 +17,7 @@ namespace EndlessHorizon
         internal RockRender(HorizonSurface surface)
         {
             this.surface = surface;
+            isSurfaceRock = surface.IsRock;
             map = surface.Map;
             domain = surface.Domain;
         }
@@ -60,7 +63,6 @@ namespace EndlessHorizon
         private static readonly Color32 Shadowed = new Color32(195, 195, 195, 255);
         private static readonly Color32 Lit = new Color32(255, 255, 255, 255);
 
-        private bool IsRock(int x, int z) => surface.IsRock(x, z);
 
         internal void PrintRock(SectionLayer layer, IntVec3 c)
         {
@@ -70,20 +72,35 @@ namespace EndlessHorizon
                 return;
             }
             if (rockDef != null) RockPrint.Fallbacks++;
+            PrintLinkedRock(layer, c, rockDef, isSurfaceRock);
+        }
+
+        private static readonly Color32[] shadeColors = new Color32[4];
+
+        // Rock drawn from its linked atlas, joining the neighbours `isRock` names. `altitude` and `shade` draw it as a
+        // mountain top seen from above (a level of a stacked map) rather than as standing rock.
+        internal void PrintLinkedRock(SectionLayer layer, IntVec3 c, ThingDef rockDef, Func<int, int, bool> isRock, float? altitude = null, Color32? shade = null)
+        {
             if (!(rockDef?.graphic is Graphic_Linked linked))
             {
                 return;
             }
+            Func<int, int, bool> IsRock = isRock;
             Material atlas = linked.SubGraphic.MatSingle;
             bool n = IsRock(c.x, c.z + 1), e = IsRock(c.x + 1, c.z), s = IsRock(c.x, c.z - 1), wv = IsRock(c.x - 1, c.z);
             int bits = (n ? 1 : 0) | (e ? 2 : 0) | (s ? 4 : 0) | (wv ? 8 : 0);
             Material mat = MaterialAtlasPool.SubMaterialFromAtlas(atlas, (LinkDirections)bits);
             Vector3 center = c.ToVector3Shifted();
-            center.y = rockDef.Altitude;
-            Printer_Plane.PrintPlane(layer, center, Vector2.one, mat);
+            center.y = altitude ?? rockDef.Altitude;
+            if (shade.HasValue)
+            {
+                for (int i = 0; i < 4; i++) shadeColors[i] = shade.Value;
+                Printer_Plane.PrintPlane(layer, center, Vector2.one, mat, 0f, false, null, shadeColors);
+            }
+            else Printer_Plane.PrintPlane(layer, center, Vector2.one, mat);
             if (linked is Graphic_LinkedCornerFiller)
             {
-                bool[] corner =
+                ReadOnlySpan<bool> corner = stackalloc bool[]
                 {
                     wv && s && IsRock(c.x - 1, c.z - 1),
                     wv && n && IsRock(c.x - 1, c.z + 1),
@@ -102,8 +119,13 @@ namespace EndlessHorizon
             }
         }
 
-        internal void PrintEdgeShadow(SectionLayer layer, IntVec3 c, bool outsideNeighboursOnly = false)
+        internal void PrintEdgeShadow(SectionLayer layer, IntVec3 c, bool outsideNeighboursOnly = false) =>
+            PrintEdgeShadow(layer, c, isSurfaceRock, outsideNeighboursOnly);
+
+        // Shadows cast by the cells `isRock` names onto `c` (or under `c` when it is one of them).
+        internal void PrintEdgeShadow(SectionLayer layer, IntVec3 c, Func<int, int, bool> isRock, bool outsideNeighboursOnly = false)
         {
+            Func<int, int, bool> IsRock = isRock;
             LayerSubMesh sm = layer.GetSubMesh(MatBases.EdgeShadow);
             float y = AltitudeLayer.Shadows.AltitudeFor();
             int x = c.x, z = c.z;

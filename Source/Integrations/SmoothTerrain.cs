@@ -319,10 +319,35 @@ namespace EndlessHorizon
             SmoothTerrainGround g = grounds.Current(map);
             if (g == null) return;
             int n = WindowCells(rect);
+            if (Compat_AsAboveSoBelow.SectionShift(map, rect, out int dz, out int slot, out int levelHeight))
+            {
+                FillLevelWindow(g, Read(s, loadMaterials, n), rect, loadMaterials, dz, slot, levelHeight, Smoothable, SeeThrough);
+                return;
+            }
             var inBounds = (bool[])inBoundsField.GetValue(s);
             if (inBounds == null || inBounds.Length < n) throw new InvalidOperationException("Smooth Terrain's scratch is smaller than its window");
             if (Array.IndexOf(inBounds, false, 0, n) < 0) return;
             FillWindow(g, Read(s, loadMaterials, n), rect, loadMaterials, true, Smoothable, SeeThrough);
+        }
+
+        // A map section on a level of a stacked map (As above, So below II): only that map's level cells are real. Gutter
+        // rows between levels and cells past the map show the ring there, which was built around the surface level, so
+        // they are read from the ring shifted by `dz` rows. The section's own cells are always drawn as they are.
+        private static void FillLevelWindow(SmoothTerrainGround g, Cells c, CellRect rect, bool loadMaterials, int dz, int slot, int levelHeight,
+            bool[] smoothable, bool[] seeThrough)
+        {
+            int x0 = rect.minX - Reach, z0 = rect.minZ - Reach, w = rect.Width + 2 * Reach, n = WindowCells(rect);
+            const byte wanted = SmoothTerrainGround.Outside | SmoothTerrainGround.Covered;
+            for (int i = 0; i < n; i++)
+            {
+                int x = x0 + i % w, z = z0 + i / w;
+                if (c.InBounds[i] && (z >= 0 && z % slot < levelHeight || rect.Contains(new IntVec3(x, 0, z)))) continue;
+                int at = g.IndexOf(x, z - dz);
+                if (at >= 0 && (g.Flags[at] & wanted) == wanted)
+                    g.Fill(at, i, c.Terrains, c.Keys, c.InBounds, c.CoversFloor, c.Foundation, c.SnowDefs, loadMaterials, smoothable, seeThrough);
+                else
+                    SmoothTerrainGround.Clear(i, c.Terrains, c.Keys, c.InBounds, c.CoversFloor, c.Foundation, c.SnowDefs, loadMaterials);
+            }
         }
 
         internal static int WindowCells(CellRect rect) => (rect.Width + 2 * Reach) * (rect.Height + 2 * Reach);

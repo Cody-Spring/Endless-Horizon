@@ -97,13 +97,13 @@ namespace EndlessHorizon
             int calls = 0;
             if (frame != null)
             {
-                Graphics.DrawMesh(frame, Matrix4x4.identity, mat, 0, null, 0, block);
+                Graphics.DrawMesh(frame, DrawShift.Matrix, mat, 0, null, 0, block);
                 calls++;
             }
             for (int i = 0; i < chunks.Count; i++)
             {
                 if (chunks[i] == null || !rects[i].Overlaps(view)) continue;
-                Graphics.DrawMesh(chunks[i], Matrix4x4.identity, mat, 0, null, 0, block);
+                Graphics.DrawMesh(chunks[i], DrawShift.Matrix, mat, 0, null, 0, block);
                 calls++;
             }
             return calls;

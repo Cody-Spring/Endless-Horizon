@@ -51,6 +51,7 @@ namespace EndlessHorizon
             Add("Realistic Rain", "realisticrain", null, "RealisticRain.ReflectionCapture", () => Compat_RealisticRain.Enable(harmony), () => Compat_RealisticRainOutside.Detail);
             Add("Scattered Stones", "scatteredstones", null, ScatteredStonesRules.RocksType, Compat_ScatteredStones.Enable, () => Compat_ScatteredStones.Detail);
             Add("Smooth Terrain", "smoothterrain", null, "ChaoticEnrico.SmoothTerrain.ShaderTerrain", () => Compat_SmoothTerrain.Enable(harmony), () => Compat_SmoothTerrain.Detail);
+            Add("As above, So below II", "asabovesobelow", null, "AsAboveSoBelow.ABBands", () => Compat_AsAboveSoBelow.Enable(harmony));
         }
 
         private static void Add(string name, string owner, string packageId, string typeName, Func<string> enable, Func<string> detail = null)

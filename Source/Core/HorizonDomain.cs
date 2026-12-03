@@ -8,6 +8,10 @@ namespace EndlessHorizon
         internal readonly int W, H, R, Stride, Rows, Cells;
         private readonly bool[] playable;
         private readonly (float x, float z)[] area;
+        private readonly float areaMinX, areaMinZ, areaMaxX, areaMaxZ;
+        // A full-width run of playable rows has an exact analytic nearest cell and edge depth.
+        private readonly int bandBottom, bandTop;
+        private readonly bool fullWidthBand;
         private readonly int[] nearest;
         private readonly int[] depth;
         private int[] edge, boundary;
@@ -21,8 +25,28 @@ namespace EndlessHorizon
             Rows = height + 2 * ring;
             Cells = Stride * Rows;
             this.area = CounterClockwise(area);
+            if (this.area is { Length: >= 3 })
+            {
+                (areaMinX, areaMinZ) = (areaMaxX, areaMaxZ) = this.area[0];
+                foreach ((float x, float z) in this.area)
+                {
+                    areaMinX = Math.Min(areaMinX, x);
+                    areaMinZ = Math.Min(areaMinZ, z);
+                    areaMaxX = Math.Max(areaMaxX, x);
+                    areaMaxZ = Math.Max(areaMaxZ, z);
+                }
+            }
             if (playable == null || Array.IndexOf(playable, false) < 0) return;
             this.playable = playable;
+            int first = Array.IndexOf(playable, true), last = Array.LastIndexOf(playable, true);
+            if (first >= 0 && first % W == 0 && last % W == W - 1
+                && Array.IndexOf(playable, false, first, last - first + 1) < 0)
+            {
+                fullWidthBand = true;
+                bandBottom = first / W;
+                bandTop = last / W;
+                return;
+            }
             nearest = NearestPlayableCells();
             depth = CellsFromEdge();
         }
@@ -44,6 +68,10 @@ namespace EndlessHorizon
 
         internal bool Drawn(int x, int z) => Outside(x, z) && (area == null || InArea(x + 0.5f, z + 0.5f));
 
+        private bool OutsideAreaBounds(int x0, int z0, int x1, int z1) =>
+            area.Length < 3 || x1 + 0.5f < areaMinX || x0 + 0.5f > areaMaxX
+            || z1 + 0.5f < areaMinZ || z0 + 0.5f > areaMaxZ;
+
         internal bool InArea(float x, float z)
         {
             if (area == null) return true;
@@ -62,6 +90,12 @@ namespace EndlessHorizon
 
         internal void Nearest(int x, int z, out int nx, out int nz)
         {
+            if (fullWidthBand)
+            {
+                nx = Math.Clamp(x, 0, W - 1);
+                nz = Math.Clamp(z, bandBottom, bandTop);
+                return;
+            }
             if (playable == null || Inside(x, z))
             {
                 nx = x < 0 ? 0 : x >= W ? W - 1 : x;
@@ -122,6 +156,8 @@ namespace EndlessHorizon
         internal int Depth(int x, int z)
         {
             if (!InMap(x, z)) return -1;
+            if (fullWidthBand)
+                return z < bandBottom || z > bandTop ? -1 : Math.Min(Math.Min(x, W - 1 - x), Math.Min(z - bandBottom, bandTop - z));
             return playable == null ? Math.Min(Math.Min(x, W - 1 - x), Math.Min(z, H - 1 - z)) : depth[z * W + x];
         }
 
@@ -133,12 +169,12 @@ namespace EndlessHorizon
 
         internal bool OnEdge(int x, int z) => playable == null
             ? x >= 0 && z >= 0 && x < W && z < H && (x == 0 || z == 0 || x == W - 1 || z == H - 1)
-            : InMap(x, z) && depth[z * W + x] == 0;
+            : Depth(x, z) == 0;
 
         internal bool NearEdge(int x, int z, int cells)
         {
             if (playable == null) return !(x >= cells && z >= cells && x < W - cells && z < H - cells);
-            return !InMap(x, z) || depth[z * W + x] < cells;
+            return !InMap(x, z) || Depth(x, z) < cells;
         }
 
         internal int[] Edge => edge ??= EdgeCells(false);
@@ -164,6 +200,7 @@ namespace EndlessHorizon
         {
             if (!(x0 > 0 && z0 > 0 && x1 < W - 1 && z1 < H - 1)) return false;
             if (playable == null) return true;
+            if (fullWidthBand) return z0 > bandBottom && z1 < bandTop;
             for (int z = z0; z <= z1; z++)
                 for (int x = x0; x <= x1; x++)
                     if (depth[z * W + x] <= 0) return false;
@@ -219,6 +256,8 @@ namespace EndlessHorizon
                     int x0 = x, z0 = z, x1 = x + size - 1, z1 = z + size - 1;
                     if (playable != null || area != null)
                     {
+                        if (area != null && OutsideAreaBounds(x0, z0, x1, z1)) continue;
+                        if (fullWidthBand && x0 >= 0 && x1 < W && z0 >= bandBottom && z1 <= bandTop) continue;
                         Split(x0, z0, x1, z1, strips);
                         continue;
                     }

@@ -40,7 +40,7 @@ namespace EndlessHorizon
             sm.tris.RemoveRange(t, sm.tris.Count - t);
         }
 
-        private static void AddWeatherMask(HorizonSurface surface, CellRect rect, SectionLayer layer)
+        private static void AddWeatherMask(HorizonSurface surface, CellRect rect, SectionLayer layer, SkyCells sky = null)
         {
             LayerSubMesh indoor = null, outdoor = null;
             foreach (IntVec3 c in rect)
@@ -49,7 +49,10 @@ namespace EndlessHorizon
                 {
                     continue;
                 }
-                WeatherCover cover = surface.Cover(c, out float overage);
+                float overage = 0f;
+                WeatherCover cover = sky?.Showing(c.x, c.z) is SkyCells shown
+                    ? (shown.IsWall(c.x, c.z) ? WeatherCover.Indoors : WeatherCover.Open)
+                    : surface.Cover(c, out overage);
                 if (cover == WeatherCover.Open) continue;
                 LayerSubMesh mask = cover == WeatherCover.Indoors
                     ? (indoor ??= layer.GetSubMesh(MatBases.IndoorMask))
@@ -58,15 +61,18 @@ namespace EndlessHorizon
             }
         }
 
+        // Mountain-top caps on levels above the surface lie on the ground, under plants and standing rock.
+        private static readonly float CapAltitude = AltitudeLayer.TerrainScatter.AltitudeFor();
+
         private static float SmoothStep(float a, float b, float v)
         {
             float t = Mathf.Clamp01((v - a) / (b - a));
             return t * t * (3f - 2f * t);
         }
 
-        public static HorizonThingsChunk Build(HorizonSurface surface, CellRect rect, RockRender rocks, FogTint tint, ref int printed, ref int fogCells)
+        public static HorizonThingsChunk Build(HorizonSurface surface, CellRect rect, RockRender rocks, FogTint tint, ref int printed, ref int fogCells, SkyCells sky = null)
         {
-            using var work = BeginBuild(surface, rect, rocks, tint);
+            using var work = BeginBuild(surface, rect, rocks, tint, sky);
             while (work.Steps.MoveNext()) { }
             printed += work.Printed;
             fogCells += work.FogCells;
@@ -113,14 +119,16 @@ namespace EndlessHorizon
             return true;
         }
 
-        public static BuildWork BeginBuild(HorizonSurface surface, CellRect rect, RockRender rocks, FogTint tint)
+        // `sky`: the chunk as seen from a level above the surface of a stacked map (see SkyLevels). Its walls, ledges and
+        // plateaus replace what the surface has in those cells; elsewhere the chunk is the surface's.
+        public static BuildWork BeginBuild(HorizonSurface surface, CellRect rect, RockRender rocks, FogTint tint, SkyCells sky = null)
         {
             var work = new BuildWork();
-            work.Steps = BuildSteps(surface, rect, rocks, tint, work).GetEnumerator();
+            work.Steps = BuildSteps(surface, rect, rocks, tint, work, sky).GetEnumerator();
             return work;
         }
 
-        private static IEnumerable<bool> BuildSteps(HorizonSurface surface, CellRect rect, RockRender rocks, FogTint tint, BuildWork work)
+        private static IEnumerable<bool> BuildSteps(HorizonSurface surface, CellRect rect, RockRender rocks, FogTint tint, BuildWork work, SkyCells sky)
         {
             Map map = surface.Map;
             HorizonDomain domain = surface.Domain;
@@ -128,8 +136,50 @@ namespace EndlessHorizon
             bool printThings = HorizonDebug.Things && HorizonSettings.Current.things;
             SectionLayer layer = work.Layer = MakeScratchLayer(map);
             var before = new List<int>();
+            ShrinkSpans shrink = Compat_AsAboveSoBelow.Banded(map) ? new ShrinkSpans() : null;
+            Func<int, int, bool> wallShown = sky == null ? null : sky.WallShown;
+            Func<int, int, bool> groundShown = sky == null ? null : sky.GroundShown;
             float maxDist = FogRamp.CoveredFrom(fogStart, surface.Ring, FogRamp.HiddenAlpha);
             bool anyFog = false;
+            // Prints a map thing at `at` instead of where it stands.
+            bool PrintAt(Thing t, IntVec3 at)
+            {
+                before.Clear();
+                for (int m = 0; m < layer.subMeshes.Count; m++)
+                {
+                    before.Add(layer.subMeshes[m].verts.Count);
+                }
+                try
+                {
+                    if (t.def.drawerType == DrawerType.RealtimeOnly) t.Graphic.Print(layer, t, 0f);
+                    else t.Print(layer);
+                }
+                catch (Exception ex)
+                {
+                    surface.PrintFailed(t.def);
+                    Log.Error($"{HorizonLog.Prefix}Printing {t.def.defName} outside the map failed; skipping this def.\n{ex}");
+                    for (int m = 0; m < layer.subMeshes.Count; m++)
+                    {
+                        Truncate(layer.subMeshes[m], m < before.Count ? before[m] : 0);
+                    }
+                    return false;
+                }
+                var delta = new Vector3(at.x - t.Position.x, 0f, at.z - t.Position.z);
+                for (int m = 0; m < layer.subMeshes.Count; m++)
+                {
+                    List<Vector3> verts = layer.subMeshes[m].verts;
+                    for (int v = m < before.Count ? before[m] : 0; v < verts.Count; v++)
+                    {
+                        verts[v] += delta;
+                    }
+                }
+                if (shrink != null && ShrinkSpans.Shrinks(t))
+                {
+                    Vector3 centre = t.TrueCenter() + delta;
+                    shrink.Record(layer.subMeshes, before, centre.x, centre.z);
+                }
+                return true;
+            }
             foreach (IntVec3 c in printThings ? rect.Cells : System.Linq.Enumerable.Empty<IntVec3>())
             {
                 yield return false;
@@ -138,6 +188,29 @@ namespace EndlessHorizon
                     continue;
                 }
                 float d = domain.Steps(c);
+                if (sky?.Showing(c.x, c.z) is SkyCells shown)
+                {
+                    if (rocks != null) rocks.PrintEdgeShadow(layer, c, wallShown);
+                    byte kind = shown.KindAt(c.x, c.z);
+                    if (kind == SkyCells.Wall)
+                    {
+                        rocks?.PrintLinkedRock(layer, c, shown.RockAt(c.x, c.z), wallShown);
+                        work.Printed++;
+                        if (shown.Fogged(c.x, c.z)) anyFog = true;
+                    }
+                    else if (kind == SkyCells.Ledge)
+                    {
+                        // The mod caps its ledges with the rock's own tiles, joined across the mountain's top.
+                        rocks?.PrintLinkedRock(layer, c, shown.RockAt(c.x, c.z), groundShown, CapAltitude, sky.CapShade(c.x, c.z));
+                        work.Printed++;
+                    }
+                    else if (kind == SkyCells.Plateau && d <= maxDist && shown.TryPlantSource(c.x, c.z, out IntVec3 from))
+                    {
+                        Plant plant = surface.PlantAt(from);
+                        if (plant != null && PrintAt(plant, c)) work.Printed++;
+                    }
+                    continue;
+                }
                 if (rocks != null)
                 {
                     if (d <= fogStart + 4)
@@ -193,43 +266,17 @@ namespace EndlessHorizon
                     {
                         continue;
                     }
-                    before.Clear();
-                    for (int m = 0; m < layer.subMeshes.Count; m++)
-                    {
-                        before.Add(layer.subMeshes[m].verts.Count);
-                    }
-                    try
-                    {
-                        if (t.def.drawerType == DrawerType.RealtimeOnly) t.Graphic.Print(layer, t, 0f);
-                        else t.Print(layer);
-                    }
-                    catch (Exception ex)
-                    {
-                        surface.PrintFailed(t.def);
-                        Log.Error($"{HorizonLog.Prefix}Printing {t.def.defName} outside the map failed; skipping this def.\n{ex}");
-                        for (int m = 0; m < layer.subMeshes.Count; m++)
-                        {
-                            Truncate(layer.subMeshes[m], m < before.Count ? before[m] : 0);
-                        }
-                        continue;
-                    }
-                    var delta = new Vector3(c.x - src.x, 0f, c.z - src.z);
-                    for (int m = 0; m < layer.subMeshes.Count; m++)
-                    {
-                        List<Vector3> verts = layer.subMeshes[m].verts;
-                        for (int v = m < before.Count ? before[m] : 0; v < verts.Count; v++)
-                        {
-                            verts[v] += delta;
-                        }
-                    }
-                    work.Printed++;
+                    if (PrintAt(t, c)) work.Printed++;
                 }
             }
             if (!anyFog)
             {
                 foreach (IntVec3 c in rect.ExpandedBy(1))
                 {
-                    if (domain.Inside(c) ? map.fogGrid.IsFogged(c) : domain.InGrid(c) && surface.Fogged(c))
+                    bool fogged = domain.Inside(c) ? map.fogGrid.IsFogged(c)
+                        : sky?.Showing(c.x, c.z) is SkyCells shown ? shown.Fogged(c.x, c.z)
+                        : domain.InGrid(c) && surface.Fogged(c);
+                    if (fogged)
                     {
                         anyFog = true;
                         break;
@@ -239,10 +286,10 @@ namespace EndlessHorizon
             yield return false;
             if (anyFog)
             {
-                work.FogCells += AddFog(surface, rect, layer, tint);
+                work.FogCells += AddFog(surface, rect, layer, tint, sky);
             }
             yield return false;
-            AddWeatherMask(surface, rect, layer);
+            AddWeatherMask(surface, rect, layer, sky);
             yield return false;
             if (printThings && rocks != null)
             {
@@ -266,11 +313,12 @@ namespace EndlessHorizon
                 sm.mesh.bounds = bounds;
                 yield return false;
             }
-            work.Result = new HorizonThingsChunk(rect, layer.subMeshes);
+            shrink?.Keep(layer.subMeshes);
+            work.Result = new HorizonThingsChunk(rect, layer.subMeshes, shrink == null || shrink.Empty ? null : shrink);
             work.Layer = null;
         }
 
-        private static int AddFog(HorizonSurface surface, CellRect rect, SectionLayer layer, FogTint fogTint)
+        private static int AddFog(HorizonSurface surface, CellRect rect, SectionLayer layer, FogTint fogTint, SkyCells sky = null)
         {
             Map map = surface.Map;
             HorizonDomain domain = surface.Domain;
@@ -281,6 +329,7 @@ namespace EndlessHorizon
                 {
                     return map.fogGrid.IsFogged(c);
                 }
+                if (sky?.Showing(x, z) is SkyCells shown) return shown.Fogged(x, z);
                 return domain.InGrid(c) && surface.Fogged(c);
             }
             bool MapFogged(int x, int z)
@@ -350,22 +399,25 @@ namespace EndlessHorizon
     {
         public readonly CellRect Rect;
         public readonly List<LayerSubMesh> subMeshes;
+        private readonly ShrinkSpans shrink;
 
-        public HorizonThingsChunk(CellRect rect, List<LayerSubMesh> subMeshes)
+        public HorizonThingsChunk(CellRect rect, List<LayerSubMesh> subMeshes, ShrinkSpans shrink = null)
         {
             Rect = rect;
             this.subMeshes = subMeshes;
+            this.shrink = shrink;
         }
 
         public int Draw()
         {
+            shrink?.Apply(DrawShift.Shrink);
             int calls = 0;
             for (int i = 0; i < subMeshes.Count; i++)
             {
                 LayerSubMesh sm = subMeshes[i];
                 if (sm.finalized && !sm.disabled)
                 {
-                    Graphics.DrawMesh(sm.mesh, Matrix4x4.identity, sm.material, sm.renderLayer);
+                    Graphics.DrawMesh(sm.mesh, DrawShift.Matrix, sm.material, sm.renderLayer);
                     calls++;
                 }
             }
